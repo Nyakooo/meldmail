@@ -280,7 +280,11 @@ func multipartSnippet(reader *multipart.Reader, depth int) string {
 }
 
 func (c *Client) abortFetch(command *upstream.FetchCommand, cause error) error {
-	if err := c.conn.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+	target := c.raw
+	if target == nil {
+		target = c.conn
+	}
+	if err := target.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
 		cause = errors.Join(cause, fmt.Errorf("imap abort connection: %w", err))
 	}
 	// Drain after closing the socket: this releases blocked literal/message channels

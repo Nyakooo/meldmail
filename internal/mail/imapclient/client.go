@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"strconv"
 	"time"
@@ -23,6 +24,7 @@ type Client struct {
 	IMAP      *upstream.Client
 	accountID int64
 	conn      net.Conn
+	raw       net.Conn
 	stop      func() bool
 }
 
@@ -78,7 +80,7 @@ func open(ctx context.Context, a storage.Account, credentials auth.Credentials, 
 	default:
 		return nil, fmt.Errorf("imap: TLS is required")
 	}
-	result = &Client{IMAP: client, conn: conn, stop: stop, accountID: a.ID}
+	result = &Client{IMAP: client, conn: conn, raw: raw, stop: stop, accountID: a.ID}
 	defer func() {
 		if err != nil {
 			if e := result.Close(); e != nil {
@@ -107,16 +109,27 @@ func open(ctx context.Context, a storage.Account, credentials auth.Credentials, 
 	return result, nil
 }
 
-// Abort closes the underlying connection immediately to unblock stalled operations.
+// Abort closes the underlying transport socket immediately without blocking on TLS close_notify.
 func (c *Client) Abort() {
-	if err := c.conn.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+	target := c.raw
+	if target == nil {
+		target = c.conn
+	}
+	if err := target.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
 		return
 	}
 }
 
 func (c *Client) Close() error {
 	c.stop()
-	if err := c.IMAP.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+	target := c.raw
+	if target == nil {
+		target = c.conn
+	}
+	if err := target.SetDeadline(time.Now().Add(2 * time.Second)); err != nil && !errors.Is(err, net.ErrClosed) && !errors.Is(err, io.ErrClosedPipe) {
+		return fmt.Errorf("imap close deadline: %w", err)
+	}
+	if err := c.IMAP.Close(); err != nil && !errors.Is(err, net.ErrClosed) && !errors.Is(err, io.ErrClosedPipe) {
 		return fmt.Errorf("imap close: %w", err)
 	}
 	return nil

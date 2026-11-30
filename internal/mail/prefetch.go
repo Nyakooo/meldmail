@@ -46,8 +46,11 @@ func (s *Service) pausePrefetch(ctx context.Context) (func(), error) {
 	done := s.prefetchDone
 	s.prefetchMu.Unlock()
 	if done != nil {
+		wait := time.NewTimer(2 * time.Second)
+		defer wait.Stop()
 		select {
 		case <-done:
+		case <-wait.C:
 		case <-ctx.Done():
 			s.prefetchMu.Lock()
 			s.activeReaders--
