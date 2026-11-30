@@ -1,14 +1,18 @@
 package mail
 
 import (
+	"bufio"
 	"context"
 	"crypto/tls"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"github.com/emersion/go-imap/v2"
 	"github.com/nyakooo/meldmail/internal/mail/imapclient"
 	"github.com/nyakooo/meldmail/internal/storage"
 	"github.com/nyakooo/meldmail/internal/testmail"
+	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -295,5 +299,131 @@ func TestCgroupWorkingSetExcludesInactiveFileCache(t *testing.T) {
 	got, ok := cgroupWorkingSet(usedPath, statPath)
 	if !ok || got != 70000000 {
 		t.Fatalf("unexpected cgroup working set: ok=%v got=%d", ok, got)
+	}
+}
+
+func TestPrefetchPreemptedPromptlyOnStalledIMAP(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	fixture := testmail.IMAP(t, "preempt@example.com", "fixture")
+	if _, err := fixture.User.Append("INBOX", strings.NewReader("From: s@example.com\r\nSubject: stall\r\nContent-Type: text/plain\r\n\r\nhi"), &imap.AppendOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	// Proxy listener fronts fixture: first connection (prefetch) stalls mid-FETCH; subsequent ones forward cleanly.
+	proxyListener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = proxyListener.Close() }()
+	stalled := make(chan struct{})
+	var connCount atomic.Int64
+	go func() {
+		for {
+			c, err := proxyListener.Accept()
+			if err != nil {
+				return
+			}
+			n := connCount.Add(1)
+			go func(client net.Conn, num int64) {
+				defer func() { _ = client.Close() }()
+				if num == 1 {
+					// TLS server that answers LOGIN/SELECT and stalls on BODYSTRUCTURE.
+					tlsConn := tls.Server(client, fixture.ServerTLS)
+					if err := tlsConn.Handshake(); err != nil {
+						return
+					}
+					defer func() { _ = tlsConn.Close() }()
+					if _, err := fmt.Fprint(tlsConn, "* OK [CAPABILITY IMAP4rev1] fixture\r\n"); err != nil {
+						return
+					}
+					reader := bufio.NewReader(tlsConn)
+					for {
+						line, err := reader.ReadString('\n')
+						if err != nil {
+							return
+						}
+						fields := strings.Fields(line)
+						if len(fields) == 0 {
+							continue
+						}
+						tag := fields[0]
+						switch {
+						case strings.Contains(line, " LOGIN "):
+							_, _ = fmt.Fprint(tlsConn, tag+" OK [CAPABILITY IMAP4rev1] ok\r\n")
+						case strings.Contains(line, " SELECT "):
+							_, _ = fmt.Fprint(tlsConn, "* 1 EXISTS\r\n* OK [UIDVALIDITY 1] ok\r\n"+tag+" OK ok\r\n")
+						case strings.Contains(line, "BODYSTRUCTURE"):
+							close(stalled)
+							// Hold connection open without replying until client closes.
+							_, _ = io.Copy(io.Discard, tlsConn)
+							return
+						default:
+							_, _ = fmt.Fprint(tlsConn, tag+" OK ok\r\n")
+						}
+					}
+				}
+				up, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", fixture.Port))
+				if err != nil {
+					return
+				}
+				defer func() { _ = up.Close() }()
+				go func() { _, _ = io.Copy(up, client); _ = up.Close() }()
+				_, _ = io.Copy(client, up)
+			}(c, n)
+		}
+	}()
+
+	store, err := storage.Open(ctx, filepath.Join(t.TempDir(), "preempt.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := store.DB.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	service, err := New(store, make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	service.memoryAvailable = func() bool { return true }
+	service.TLSConfig = fixture.ClientTLS
+	port := proxyListener.Addr().(*net.TCPAddr).Port
+	a, err := service.Prepare(ctx, AccountInput{Account: storage.Account{Email: "preempt@example.com", Provider: "custom", IMAPHost: "127.0.0.1", IMAPPort: port, IMAPTLS: "implicit", SMTPHost: "127.0.0.1", SMTPPort: 465, SMTPTLS: "implicit", ProxyMode: "direct"}, Password: "fixture"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err = store.SaveAccount(ctx, a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	folder, err := store.PrepareFolder(ctx, a.ID, "INBOX", "inbox", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e, err := store.SaveMetadata(ctx, folder, storage.Email{UID: 1, Subject: "stall", ToAddrs: "[]", CCAddrs: "[]", Date: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bgCtx, stopBG := context.WithCancel(ctx)
+	bgDone := make(chan struct{})
+	go func() {
+		defer close(bgDone)
+		service.runBodyPrefetch(bgCtx)
+	}()
+	defer func() {
+		stopBG()
+		<-bgDone
+	}()
+	<-stalled
+	started := time.Now()
+	if _, err := service.Sync(ctx, a.ID); err != nil {
+		t.Fatalf("sync failed after preemption: %v", err)
+	}
+	if _, err := service.Read(ctx, e.ID); err != nil {
+		t.Fatalf("read failed after preemption: %v", err)
+	}
+	if time.Since(started) > 2*time.Second {
+		t.Fatalf("preemption took too long: %v", time.Since(started))
 	}
 }

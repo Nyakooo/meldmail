@@ -152,6 +152,11 @@ func (s *Service) purgeAccountTrashBatch(ctx context.Context, accountID int64, f
 func (s *Service) purgeTrash(ctx context.Context, accountID, emailID int64) (result error) {
 	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
+	leave, err := s.pausePrefetch(ctx)
+	if err != nil {
+		return err
+	}
+	defer leave()
 	release, err := s.Limiter.Acquire(ctx, accountID)
 	if err != nil {
 		return err

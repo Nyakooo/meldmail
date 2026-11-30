@@ -19,7 +19,7 @@ func Failure(err error) []slog.Attr {
 	}
 	stage := "operation"
 	text := strings.ToLower(err.Error())
-	for _, candidate := range []string{"imap recover destination", "imap recover uid", "imap metadata fetch", "imap reconcile select", "imap idle select", "imap idle completion", "imap stop idle", "imap password authentication", "imap provider id", "imap starttls", "imap greeting", "imap tls", "imap dial", "imap select", "imap idle", "imap move", "imap store flags", "smtp authentication", "smtp starttls", "smtp greeting", "smtp ehlo", "smtp tls", "smtp dial", "logging", "config", "proxy connect response", "proxy connect", "proxy socks5", "storage"} {
+	for _, candidate := range []string{"sync wait prefetch", "sync wait limiter", "imap recover destination", "imap recover uid", "imap metadata fetch", "imap snippet read", "imap snippet drain", "imap body structure", "imap part fetch", "imap reconcile select", "imap idle select", "imap idle completion", "imap stop idle", "imap password authentication", "imap provider id", "imap starttls", "imap greeting", "imap tls", "imap dial", "imap select", "imap idle", "imap move", "imap store flags", "smtp authentication", "smtp starttls", "smtp greeting", "smtp ehlo", "smtp tls", "smtp dial", "logging", "config", "proxy connect response", "proxy connect", "proxy socks5", "storage"} {
 		if strings.Contains(text, candidate) {
 			stage = candidate
 			break

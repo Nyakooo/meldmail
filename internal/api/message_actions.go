@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"io"
@@ -65,8 +66,14 @@ func messageError(w http.ResponseWriter, err error) {
 		http.Error(w, "message is no longer available; synchronize the mailbox", 404)
 	case errors.Is(err, mail.ErrInvalidMessage):
 		http.Error(w, "invalid outgoing message", 400)
+	case errors.Is(err, sql.ErrNoRows):
+		http.Error(w, "not found", 404)
+	case errors.Is(err, context.DeadlineExceeded):
+		http.Error(w, "message read timed out; check network or proxy", 504)
+	case strings.Contains(err.Error(), "storage "), strings.Contains(err.Error(), "mail read local body"), strings.Contains(err.Error(), "mail load "), strings.Contains(err.Error(), "mail decode cached"):
+		http.Error(w, "storage operation failed", 500)
 	default:
-		storageError(w, err)
+		http.Error(w, "failed to read message; check network, proxy, or mailbox connection", 502)
 	}
 }
 func (s *Server) downloadAttachment(w http.ResponseWriter, r *http.Request) {

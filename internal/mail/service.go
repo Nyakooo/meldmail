@@ -278,7 +278,7 @@ func (s *Service) Sync(ctx context.Context, id int64) (count int, result error) 
 	defer cancel()
 	leave, err := s.pausePrefetch(ctx)
 	if err != nil {
-		return 0, err
+		return 0, fmt.Errorf("sync wait prefetch: %w", err)
 	}
 	defer func() {
 		leave()
@@ -286,9 +286,14 @@ func (s *Service) Sync(ctx context.Context, id int64) (count int, result error) 
 			s.wakePrefetch()
 		}
 	}()
-	release, err := s.Limiter.Acquire(ctx, id)
+	waitCtx, cancelWait := context.WithTimeout(ctx, 45*time.Second)
+	release, err := s.Limiter.Acquire(waitCtx, id)
+	cancelWait()
 	if err != nil {
-		return 0, err
+		if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+			return 0, fmt.Errorf("sync wait limiter: %w", syncer.ErrBusy)
+		}
+		return 0, fmt.Errorf("sync wait limiter: %w", err)
 	}
 	defer release()
 	a, err := s.Store.Account(ctx, id)
