@@ -63,44 +63,28 @@ func (s *Service) Read(ctx context.Context, id int64) (result EmailContent, resu
 func (s *Service) ReadTo(ctx context.Context, id int64, consume func(EmailContent) error) error {
 	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
-	s.prefetchMu.Lock()
-	s.activeReaders++
-	if s.cancelPrefetch != nil {
-		s.cancelPrefetch()
+	leave, err := s.pausePrefetch(ctx)
+	if err != nil {
+		return err
 	}
-	s.prefetchMu.Unlock()
-	defer func() {
-		s.prefetchMu.Lock()
-		s.activeReaders--
-		s.prefetchMu.Unlock()
-	}()
+	defer leave()
 	select {
 	case s.bodyMemory <- struct{}{}:
 	case <-ctx.Done():
 		return ctx.Err()
 	}
 	defer func() { <-s.bodyMemory }()
-	content, err := s.readBody(ctx, id, false)
+	content, err := s.readBody(ctx, id)
 	if err != nil {
 		return err
 	}
 	return consume(content)
 }
 
-func (s *Service) readBody(ctx context.Context, id int64, prefetch bool) (result EmailContent, resultErr error) {
+func (s *Service) readBody(ctx context.Context, id int64) (result EmailContent, resultErr error) {
 	e, account, folder, err := s.emailSource(ctx, id)
 	if err != nil {
 		return result, err
-	}
-	if prefetch {
-		if account.Status != "active" || e.IsRead || folder.Role != "inbox" {
-			return result, nil
-		}
-		release, err := s.Limiter.Acquire(ctx, account.ID)
-		if err != nil {
-			return result, err
-		}
-		defer release()
 	}
 	source, err := bodySource(e, account, folder)
 	if err != nil {
@@ -126,12 +110,9 @@ func (s *Service) readBody(ctx context.Context, id int64, prefetch bool) (result
 		return result, err
 	}
 	defer release()
-	if prefetch {
-		s.updateBackgroundActivity(func(activity *BackgroundActivity) {
-			activity.Prefetch = &BodyPrefetch{AccountID: account.ID, Subject: e.Subject}
-		})
-		defer s.updateBackgroundActivity(func(activity *BackgroundActivity) { activity.Prefetch = nil })
-	}
+	accountID := account.ID
+	started := time.Now()
+	defer func() { logMailOperation(ctx, accountID, "read", started, resultErr, -1) }()
 	e, account, f, c, err := s.openEmail(ctx, id)
 	if err != nil {
 		return result, err
@@ -141,7 +122,18 @@ func (s *Service) readBody(ctx context.Context, id int64, prefetch bool) (result
 			resultErr = errors.Join(resultErr, err)
 		}
 	}()
-	content, err := c.Read(ctx, e, f)
+	return s.fetchSanitizeAndCache(ctx, c, e, account, f, false)
+}
+
+func (s *Service) fetchSanitizeAndCache(ctx context.Context, c *imapclient.Client, e storage.Email, account storage.Account, f storage.Folder, selected bool) (EmailContent, error) {
+	var result EmailContent
+	var content imapclient.Content
+	var err error
+	if selected {
+		content, err = c.ReadSelected(ctx, e)
+	} else {
+		content, err = c.Read(ctx, e, f)
+	}
 	if err != nil {
 		return result, err
 	}
@@ -162,7 +154,7 @@ func (s *Service) readBody(ctx context.Context, id int64, prefetch bool) (result
 		return result, imapclient.ErrBodyTooLarge
 	}
 	result = EmailContent{Email: e, Content: content}
-	source, err = bodySource(e, account, f)
+	source, err := bodySource(e, account, f)
 	if err != nil {
 		return result, err
 	}
@@ -198,6 +190,11 @@ func bodySource(email storage.Email, account storage.Account, folder storage.Fol
 func (s *Service) Download(ctx context.Context, id int64, partID string, consume func(imapclient.Part, io.Reader) error) (result error) {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
+	leave, err := s.pausePrefetch(ctx)
+	if err != nil {
+		return err
+	}
+	defer leave()
 	release, err := s.acquireInteractive(ctx)
 	if err != nil {
 		return err
@@ -234,17 +231,9 @@ func (s *Service) openEmail(ctx context.Context, id int64) (storage.Email, stora
 	if err != nil {
 		return e, a, f, nil, err
 	}
-	credentials, err := s.Credentials(a)
+	client, err := s.openAccountIMAP(ctx, a)
 	if err != nil {
-		return e, a, f, nil, fmt.Errorf("mail decrypt credentials: %w", err)
-	}
-	dialer, err := s.Dialer(ctx, a)
-	if err != nil {
-		return e, a, f, nil, fmt.Errorf("mail resolve proxy: %w", err)
-	}
-	client, err := imapclient.Open(ctx, a, credentials, dialer, s.TLSConfig)
-	if err != nil {
-		return e, a, f, nil, fmt.Errorf("mail open IMAP: %w", err)
+		return e, a, f, nil, err
 	}
 	return e, a, f, client, nil
 }
@@ -299,6 +288,11 @@ func (s *Service) Send(ctx context.Context, input SendInput) (result error) {
 	}
 	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
+	leave, err := s.pausePrefetch(ctx)
+	if err != nil {
+		return err
+	}
+	defer leave()
 	account, err := s.Store.Account(ctx, input.AccountID)
 	if err != nil {
 		return err

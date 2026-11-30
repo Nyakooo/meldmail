@@ -189,6 +189,19 @@ func (s *Service) processAccountFlagActions(ctx context.Context, accountID int64
 	}
 	batchCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	leave, err := s.pausePrefetch(batchCtx)
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		for _, action := range group {
+			if failErr := s.recordFlagFailure(ctx, action, err, recheck); failErr != nil {
+				return failErr
+			}
+		}
+		return nil
+	}
+	defer leave()
 	release, err := s.Limiter.Acquire(batchCtx, accountID)
 	if err != nil {
 		if errors.Is(err, syncer.ErrBusy) {
@@ -377,7 +390,7 @@ func (s *Service) recordFlagFailure(ctx context.Context, action storage.FlagActi
 			}
 		}
 	} else {
-		delays := []time.Duration{5 * time.Second, 15 * time.Second, 30 * time.Second, 60 * time.Second}
+		delays := []time.Duration{5 * time.Second, 15 * time.Second, 30 * time.Second, 60 * time.Second, 5 * time.Minute, 15 * time.Minute, 30 * time.Minute}
 		index := action.Attempts - 1
 		if index >= len(delays) {
 			index = len(delays) - 1

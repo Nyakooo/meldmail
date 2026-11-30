@@ -28,23 +28,28 @@ import (
 )
 
 type Service struct {
-	activityMu     sync.Mutex
-	activity       BackgroundActivity
-	HostProxyURL   string // Immutable after startup; supplied by deployment configuration.
-	Store          *storage.Store
-	Cipher         *secret.Cipher
-	Limiter        *syncer.Limiter
-	TLSConfig      *tls.Config
-	Events         *sse.Broker
-	Workers        *syncer.Manager
-	interactive    chan struct{}
-	bodyMemory     chan struct{}
-	prefetchWake   chan struct{}
-	prefetchMu     sync.Mutex
-	cancelPrefetch context.CancelFunc
-	activeReaders  int
-	flagWake       chan struct{}
-	configWork     chan struct{}
+	activityMu        sync.Mutex
+	activity          BackgroundActivity
+	HostProxyURL      string // Immutable after startup; supplied by deployment configuration.
+	Store             *storage.Store
+	Cipher            *secret.Cipher
+	Limiter           *syncer.Limiter
+	TLSConfig         *tls.Config
+	Events            *sse.Broker
+	Workers           *syncer.Manager
+	interactive       chan struct{}
+	bodyMemory        chan struct{}
+	prefetchWake      chan struct{}
+	prefetchMu        sync.Mutex
+	cancelPrefetch    context.CancelFunc
+	prefetchDone      chan struct{}
+	prefetchPreempted bool
+	activeReaders     int
+	gcMu              sync.Mutex
+	lastPrefetchGC    time.Time
+	memoryAvailable   func() bool
+	flagWake          chan struct{}
+	configWork        chan struct{}
 }
 
 func New(store *storage.Store, key []byte) (*Service, error) {
@@ -251,24 +256,41 @@ func (s *Service) Dialer(ctx context.Context, a storage.Account) (*proxy.Dialer,
 	slog.InfoContext(ctx, "mail connection configured", "account_id", a.ID, "provider", a.Provider, "proxy_mode", mode)
 	return proxy.New(mode, endpoint, global)
 }
+func (s *Service) openAccountIMAP(ctx context.Context, a storage.Account) (*imapclient.Client, error) {
+	credentials, err := s.Credentials(a)
+	if err != nil {
+		return nil, fmt.Errorf("mail decrypt credentials: %w", err)
+	}
+	dialer, err := s.Dialer(ctx, a)
+	if err != nil {
+		return nil, fmt.Errorf("mail resolve proxy: %w", err)
+	}
+	client, err := imapclient.Open(ctx, a, credentials, dialer, s.TLSConfig)
+	if err != nil {
+		return nil, fmt.Errorf("mail open IMAP: %w", err)
+	}
+	return client, nil
+}
 func (s *Service) Sync(ctx context.Context, id int64) (count int, result error) {
 	started := time.Now()
 	defer func() { logMailOperation(ctx, id, "sync", started, result, count) }()
 	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
-	release, err := s.Limiter.Acquire(ctx, id)
+	leave, err := s.pausePrefetch(ctx)
 	if err != nil {
 		return 0, err
 	}
 	defer func() {
-		release()
+		leave()
 		if result == nil {
-			select {
-			case s.prefetchWake <- struct{}{}:
-			default:
-			}
+			s.wakePrefetch()
 		}
 	}()
+	release, err := s.Limiter.Acquire(ctx, id)
+	if err != nil {
+		return 0, err
+	}
+	defer release()
 	a, err := s.Store.Account(ctx, id)
 	if err != nil {
 		return 0, err

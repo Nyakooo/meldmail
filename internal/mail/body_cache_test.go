@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"github.com/emersion/go-imap/v2"
+	"github.com/nyakooo/meldmail/internal/mail/imapclient"
 	"github.com/nyakooo/meldmail/internal/storage"
 	"github.com/nyakooo/meldmail/internal/testmail"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -178,5 +180,120 @@ func TestBodySavedAndReadLocallyAfterReopen(t *testing.T) {
 	warning, err := service.Read(ctx, id)
 	if err != nil || warning.Cached || warning.CacheWarning == "" || warning.HTML != first.HTML {
 		t.Fatal("cache write failure prevented reading or was hidden", err)
+	}
+}
+
+func TestIdleBackgroundPrefetchReusesConnectionAndCachesAll(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	fixture := testmail.IMAP(t, "batch@example.com", "fixture")
+	const total = 18
+	for i := 1; i <= total; i++ {
+		flags := []imap.Flag(nil)
+		if i%2 == 0 {
+			flags = []imap.Flag{imap.FlagSeen}
+		}
+		raw := "From: sender@example.com\r\nSubject: batch item\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nhello cached body"
+		if _, err := fixture.User.Append("INBOX", strings.NewReader(raw), &imap.AppendOptions{Flags: flags}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Include one oversized message that must cool down without blocking the rest.
+	oversizedRaw := "From: sender@example.com\r\nSubject: too big\r\nContent-Type: text/plain\r\n\r\n" + strings.Repeat("x", int(imapclient.MaxBodyBytes)+1)
+	if _, err := fixture.User.Append("INBOX", strings.NewReader(oversizedRaw), &imap.AppendOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	store, err := storage.Open(ctx, filepath.Join(t.TempDir(), "batch.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := store.DB.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	service, err := New(store, make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	service.memoryAvailable = func() bool { return true }
+	var connections atomic.Int64
+	tlsCfg := fixture.ClientTLS.Clone()
+	tlsCfg.VerifyConnection = func(tls.ConnectionState) error {
+		connections.Add(1)
+		return nil
+	}
+	service.TLSConfig = tlsCfg
+	a, err := service.Prepare(ctx, AccountInput{Account: storage.Account{Email: "batch@example.com", Provider: "custom", IMAPHost: "127.0.0.1", IMAPPort: fixture.Port, IMAPTLS: "implicit", SMTPHost: "127.0.0.1", SMTPPort: 465, SMTPTLS: "implicit", ProxyMode: "direct"}, Password: "fixture"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err = store.SaveAccount(ctx, a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.Sync(ctx, a.ID); err != nil {
+		t.Fatal(err)
+	}
+	connections.Store(0)
+
+	emailCooldown := make(map[int64]time.Time)
+	accountCooldown := make(map[int64]time.Time)
+	service.prefetchBodies(ctx, emailCooldown, accountCooldown)
+
+	var cached int
+	if err := store.DB.QueryRowContext(ctx, "SELECT COUNT(*) FROM email_bodies").Scan(&cached); err != nil {
+		t.Fatal(err)
+	}
+	if cached != total {
+		t.Fatalf("expected %d cached bodies (read + unread > 16), got %d", total, cached)
+	}
+	if got := connections.Load(); got > 3 {
+		t.Fatalf("expected connection reuse across batch, opened %d connections for %d emails", got, total)
+	}
+	if len(emailCooldown) != 1 {
+		t.Fatalf("expected oversized email in cooldown, got %d", len(emailCooldown))
+	}
+
+	// All 18 cached emails must now be readable locally with zero network access.
+	offlineTLS := fixture.ClientTLS.Clone()
+	offlineTLS.VerifyConnection = func(tls.ConnectionState) error {
+		return errors.New("network must not be accessed for prefetched emails")
+	}
+	service.TLSConfig = offlineTLS
+	page, err := store.ListEmails(ctx, storage.EmailQuery{Limit: 50})
+	if err != nil {
+		t.Fatal(err)
+	}
+	readLocally := 0
+	for _, item := range page.Emails {
+		if item.Subject == "too big" {
+			continue
+		}
+		content, err := service.Read(ctx, item.ID)
+		if err != nil || !content.Local {
+			t.Fatalf("email %d (%s) not served locally: %v", item.ID, item.Subject, err)
+		}
+		readLocally++
+	}
+	if readLocally != total {
+		t.Fatalf("expected %d locally readable emails, got %d", total, readLocally)
+	}
+}
+
+func TestCgroupWorkingSetExcludesInactiveFileCache(t *testing.T) {
+	dir := t.TempDir()
+	usedPath := filepath.Join(dir, "memory.current")
+	statPath := filepath.Join(dir, "memory.stat")
+	if err := os.WriteFile(usedPath, []byte("160000000\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(statPath, []byte("anon 50000000\ninactive_file 90000000\nactive_file 10000000\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, ok := cgroupWorkingSet(usedPath, statPath)
+	if !ok || got != 70000000 {
+		t.Fatalf("unexpected cgroup working set: ok=%v got=%d", ok, got)
 	}
 }

@@ -85,6 +85,11 @@ func (s *Service) reconcileAccount(ctx context.Context, id int64) (result error)
 	defer func() { logMailOperation(ctx, id, "reconcile", started, result, -1) }()
 	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
+	leave, err := s.pausePrefetch(ctx)
+	if err != nil {
+		return err
+	}
+	defer leave()
 	release, err := s.Limiter.Acquire(ctx, id)
 	if err != nil {
 		return err
@@ -145,6 +150,12 @@ func logMailOperation(ctx context.Context, id int64, operation string, started t
 		level = slog.LevelWarn
 		if errors.Is(cause, context.Canceled) && ctx.Err() == context.Canceled {
 			outcome = "canceled"
+			level = slog.LevelInfo
+		} else if errors.Is(cause, syncer.ErrBusy) {
+			outcome = "busy"
+			level = slog.LevelInfo
+		} else if errors.Is(cause, syncer.ErrNoIdle) {
+			outcome = "polling"
 			level = slog.LevelInfo
 		}
 		attrs = append(attrs, logging.Failure(cause)...)

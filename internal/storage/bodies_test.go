@@ -189,3 +189,50 @@ func TestBodyCacheMigrationPreservesExistingMetadata(t *testing.T) {
 		t.Fatal("cache migration missing or nonempty", err)
 	}
 }
+
+func TestBodyPrefetchTargetsPrioritizesAndCoversReadAndArchive(t *testing.T) {
+	s, a, inbox, unreadInbox := cachedBodyFixture(t)
+	ctx := context.Background()
+	readInbox, err := s.SaveMetadata(ctx, inbox, Email{UID: 2, IsRead: true, ToAddrs: "[]", CCAddrs: "[]", Date: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	archive, err := s.PrepareFolder(ctx, a.ID, "Archive", "archive", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	archivedEmail, err := s.SaveMetadata(ctx, archive, Email{UID: 1, IsRead: true, ToAddrs: "[]", CCAddrs: "[]", Date: 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	trash, err := s.PrepareFolder(ctx, a.ID, "Trash", "trash", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.SaveMetadata(ctx, trash, Email{UID: 1, IsRead: false, ToAddrs: "[]", CCAddrs: "[]", Date: 30}); err != nil {
+		t.Fatal(err)
+	}
+	targets, err := s.BodyPrefetchTargets(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(targets) != 3 || targets[0].EmailID != unreadInbox.ID || targets[1].EmailID != readInbox.ID || targets[2].EmailID != archivedEmail.ID {
+		t.Fatalf("unexpected prefetch priority order: %+v", targets)
+	}
+	// When cache usage reaches entry cap, only unread inbox emails remain eligible.
+	if _, err := s.DB.ExecContext(ctx, `WITH RECURSIVE n(x) AS (SELECT 100 UNION ALL SELECT x+1 FROM n WHERE x<?)
+	 INSERT INTO emails(account_id,folder_id,uid,is_read,date,created_at) SELECT ?,?,x,1,0,0 FROM n`, 100+BodyCacheEntries-1, a.ID, archive.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.DB.ExecContext(ctx, `INSERT INTO email_bodies(email_id,source_key,html,text,attachments_json,size_bytes,stored_at,last_access)
+	 SELECT id,'v1','','x','[]',3,0,id FROM emails WHERE id>=?`, archivedEmail.ID+2); err != nil {
+		t.Fatal(err)
+	}
+	targets, err = s.BodyPrefetchTargets(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(targets) != 1 || targets[0].EmailID != unreadInbox.ID {
+		t.Fatalf("expected only unread inbox when cache is full: %+v", targets)
+	}
+}

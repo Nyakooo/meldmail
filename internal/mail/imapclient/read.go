@@ -161,8 +161,15 @@ func (c *Client) part(e storage.Email, part Part, partial *imap.SectionPartial, 
 	return nil
 }
 func (c *Client) Read(ctx context.Context, e storage.Email, f storage.Folder) (Content, error) {
-	result := Content{Attachments: make([]Part, 0)}
 	if err := c.SelectMessage(ctx, e, f); err != nil {
+		return Content{Attachments: make([]Part, 0)}, err
+	}
+	return c.ReadSelected(ctx, e)
+}
+
+func (c *Client) ReadSelected(ctx context.Context, e storage.Email) (Content, error) {
+	result := Content{Attachments: make([]Part, 0)}
+	if err := ctx.Err(); err != nil {
 		return result, err
 	}
 	structure, err := c.Structure(e)
@@ -180,13 +187,16 @@ func (c *Client) Read(ctx context.Context, e storage.Email, f storage.Folder) (C
 		return result, ErrBodyTooLarge
 	}
 	var buffer bytes.Buffer
-	err = c.part(e, *body, &imap.SectionPartial{Size: wireLimit + 1}, func(raw io.Reader) error {
-		reader, err := decoded(raw, *body, true)
+	err = c.part(e, *body, nil, func(raw io.Reader) error {
+		reader, err := decoded(&wireLimitReader{reader: raw, remaining: wireLimit}, *body, true)
 		if err != nil {
 			return err
 		}
 		n, err := io.Copy(&buffer, io.LimitReader(reader, MaxBodyBytes+1))
 		if err != nil {
+			if errors.Is(err, ErrBodyTooLarge) {
+				return ErrBodyTooLarge
+			}
 			return fmt.Errorf("imap body decode: %w", err)
 		}
 		if n > MaxBodyBytes {
@@ -203,6 +213,23 @@ func (c *Client) Read(ctx context.Context, e storage.Email, f storage.Folder) (C
 		result.Text = buffer.String()
 	}
 	return result, nil
+}
+
+type wireLimitReader struct {
+	reader    io.Reader
+	remaining int64
+}
+
+func (w *wireLimitReader) Read(p []byte) (int, error) {
+	if w.remaining <= 0 {
+		return 0, ErrBodyTooLarge
+	}
+	if int64(len(p)) > w.remaining {
+		p = p[:w.remaining]
+	}
+	n, err := w.reader.Read(p)
+	w.remaining -= int64(n)
+	return n, err
 }
 func (c *Client) Download(ctx context.Context, e storage.Email, f storage.Folder, id string, consume func(Part, io.Reader) error) error {
 	if len(id) > 128 {

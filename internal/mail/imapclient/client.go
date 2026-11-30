@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"strconv"
+	"time"
 
 	"github.com/emersion/go-imap/v2"
 	upstream "github.com/emersion/go-imap/v2/imapclient"
@@ -47,6 +48,13 @@ func open(ctx context.Context, a storage.Account, credentials auth.Credentials, 
 			}
 		}
 	}()
+	deadline := time.Now().Add(25 * time.Second)
+	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
+		deadline = ctxDeadline
+	}
+	if err = raw.SetDeadline(deadline); err != nil {
+		return nil, fmt.Errorf("imap handshake deadline: %w", err)
+	}
 	cfg := &tls.Config{ServerName: a.IMAPHost, MinVersion: tls.VersionTLS12}
 	if tlsConfig != nil {
 		cfg = tlsConfig.Clone()
@@ -93,8 +101,19 @@ func open(ctx context.Context, a storage.Account, credentials auth.Credentials, 
 			return result, fmt.Errorf("imap provider ID: %w", err)
 		}
 	}
+	if err = raw.SetDeadline(time.Time{}); err != nil {
+		return result, fmt.Errorf("imap clear handshake deadline: %w", err)
+	}
 	return result, nil
 }
+
+// Abort closes the underlying connection immediately to unblock stalled operations.
+func (c *Client) Abort() {
+	if err := c.conn.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+		return
+	}
+}
+
 func (c *Client) Close() error {
 	c.stop()
 	if err := c.IMAP.Close(); err != nil && !errors.Is(err, net.ErrClosed) {

@@ -76,28 +76,68 @@ SELECT email_id FROM (
 	return nil
 }
 
+type BodyPrefetchCandidate struct {
+	EmailID   int64
+	AccountID int64
+	FolderID  int64
+}
+
 func (s *Store) BodyPrefetchCandidates(ctx context.Context) ([]int64, error) {
-	rows, err := s.DB.QueryContext(ctx, `SELECT recent.id FROM (
- SELECT e.id, e.date, a.proxy_mode <> 'direct' AS proxied
+	targets, err := s.BodyPrefetchTargets(ctx)
+	if err != nil {
+		return nil, err
+	}
+	ids := make([]int64, len(targets))
+	for i, target := range targets {
+		ids[i] = target.EmailID
+	}
+	return ids, nil
+}
+
+// BodyPrefetchTargets returns uncached active non-trash emails ordered by
+// unread inbox priority, proxy latency risk, and recency within the cache cap.
+func (s *Store) BodyPrefetchTargets(ctx context.Context) (targets []BodyPrefetchCandidate, resultErr error) {
+	var cachedEntries int
+	var cachedBytes int64
+	if err := s.DB.QueryRowContext(ctx, "SELECT COUNT(*), COALESCE(SUM(size_bytes), 0) FROM email_bodies").Scan(&cachedEntries, &cachedBytes); err != nil {
+		return nil, fmt.Errorf("storage read body cache usage: %w", err)
+	}
+	unreadOnly := cachedEntries >= BodyCacheEntries || cachedBytes >= BodyCacheBytes*9/10
+	filter := ""
+	if unreadOnly {
+		filter = " AND recent.role='inbox' AND recent.is_read=0"
+	}
+	query := `SELECT recent.id, recent.account_id, recent.folder_id FROM (
+ SELECT e.id, e.account_id, e.folder_id, e.date, e.is_read, f.role, (a.proxy_mode <> 'direct') AS proxied
  FROM emails e JOIN accounts a ON a.id=e.account_id JOIN folders f ON f.id=e.folder_id
- WHERE e.is_read=0 AND f.role='inbox' AND a.status='active'
- ORDER BY proxied DESC, e.date DESC, e.id DESC LIMIT ?
-) recent WHERE NOT EXISTS (SELECT 1 FROM email_bodies b WHERE b.email_id=recent.id)
-ORDER BY recent.proxied DESC, recent.date DESC, recent.id DESC`, 16)
+ WHERE a.status='active' AND f.role<>'trash' AND NOT ` + pendingRemovalSQL("e.id", false) + `
+ ORDER BY
+  CASE WHEN f.role='inbox' AND e.is_read=0 THEN 0 WHEN f.role='inbox' THEN 1 ELSE 2 END ASC,
+  e.date DESC, e.id DESC
+ LIMIT ?
+) recent
+WHERE NOT EXISTS (SELECT 1 FROM email_bodies b WHERE b.email_id=recent.id)` + filter + `
+ORDER BY
+ CASE WHEN recent.role='inbox' AND recent.is_read=0 THEN 0 WHEN recent.role='inbox' THEN 1 ELSE 2 END ASC,
+ recent.proxied DESC, recent.date DESC, recent.id DESC`
+	rows, err := s.DB.QueryContext(ctx, query, BodyCacheEntries)
 	if err != nil {
 		return nil, fmt.Errorf("storage list body prefetch candidates: %w", err)
 	}
-	defer rows.Close()
-	var ids []int64
+	defer func() {
+		if err := rows.Close(); err != nil {
+			resultErr = errors.Join(resultErr, fmt.Errorf("storage close body prefetch candidates: %w", err))
+		}
+	}()
 	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
+		var item BodyPrefetchCandidate
+		if err := rows.Scan(&item.EmailID, &item.AccountID, &item.FolderID); err != nil {
 			return nil, fmt.Errorf("storage scan body prefetch candidate: %w", err)
 		}
-		ids = append(ids, id)
+		targets = append(targets, item)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("storage iterate body prefetch candidates: %w", err)
 	}
-	return ids, nil
+	return targets, nil
 }

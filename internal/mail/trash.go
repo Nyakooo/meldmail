@@ -98,6 +98,11 @@ func (s *Service) PurgeEmails(ctx context.Context, ids []int64) error {
 func (s *Service) purgeAccountTrashBatch(ctx context.Context, accountID int64, folderOrder []int64, lookup func(int64) (storage.Folder, []uint32, []int64)) (result error) {
 	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
+	leave, err := s.pausePrefetch(ctx)
+	if err != nil {
+		return err
+	}
+	defer leave()
 	release, err := s.Limiter.Acquire(ctx, accountID)
 	if err != nil {
 		return err
