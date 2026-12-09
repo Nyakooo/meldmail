@@ -62,6 +62,21 @@ func run() (result error) {
 			result = errors.Join(result, fmt.Errorf("close database: %w", err))
 		}
 	}()
+	if c.NoAuthSet {
+		val := "false"
+		if c.NoAuth {
+			val = "true"
+		}
+		if err := store.PutSetting(ctx, "no_auth", val); err != nil {
+			return err
+		}
+	}
+	noAuth := c.NoAuth
+	if !c.NoAuthSet {
+		if v, err := store.Setting(ctx, "no_auth"); err == nil && v == "true" {
+			noAuth = true
+		}
+	}
 	if c.AdminPassword != "" {
 		hash, err := bcrypt.GenerateFromPassword([]byte(c.AdminPassword), bcrypt.DefaultCost)
 		if err != nil {
@@ -70,8 +85,10 @@ func run() (result error) {
 		if err := store.InitPassword(ctx, string(hash)); err != nil {
 			return err
 		}
-	} else if _, err := store.Setting(ctx, "admin_password"); err != nil {
-		return fmt.Errorf("configure MELDMAIL_ADMIN_PASSWORD for first startup: %w", err)
+	} else if !noAuth {
+		if _, err := store.Setting(ctx, "admin_password"); err != nil {
+			return fmt.Errorf("configure MELDMAIL_ADMIN_PASSWORD for first startup: %w", err)
+		}
 	}
 	mailService, err := mail.New(store, c.MasterKey)
 	if err != nil {

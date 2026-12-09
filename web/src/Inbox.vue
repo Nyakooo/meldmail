@@ -16,7 +16,8 @@ import MCPPanel from './MCPPanel.vue'
 import ApprovalReview from './ApprovalReview.vue'
 import type { Account, Email, EmailPage, EmailUpdate, ComposeAction, Approval, SystemStats as StatsData, CategoryCounts } from './types'
 import { request, errorMessage } from './http'
-const emit = defineEmits<{ logout: []; passwordChanged: [] }>()
+const props = defineProps<{ noAuth?: boolean }>()
+const emit = defineEmits<{ logout: []; passwordChanged: []; noAuthChanged: [enabled: boolean] }>()
 const { notificationsEnabled, toggleNotifications, notify } = useSystemNotifications()
 const settingsDialog = ref<HTMLDialogElement | null>(null)
 const notificationFeedback = ref('')
@@ -46,6 +47,11 @@ const somePageSelected = computed(() => selectedEmails.value.length > 0 && !allP
 const settings = ref<'account' | 'transfer' | 'proxy' | null>(null)
 const passwordOpen = ref(false)
 const loading = ref(false)
+const showLoading = ref(false)
+const noAuthBusy = ref(false)
+const noAuthFeedback = ref('')
+const composingSearch = ref(false)
+let loadingTimer: ReturnType<typeof setTimeout> | undefined
 const syncing = ref(false)
 const syncingAccountIds = ref<number[]>([])
 const isAccountSyncing = (id: number) => syncingAccountIds.value.includes(id)
@@ -84,6 +90,7 @@ async function loadAccounts() { accounts.value = await request<Account[]>('/api/
 async function loadEmails(targetCursor = pageCursor.value) {
  activeRequest?.abort(); const controller = new AbortController(); activeRequest = controller
  const current = ++sequence; const revision = eventRevision; loading.value = true; error.value = ''
+ clearTimeout(loadingTimer); loadingTimer = setTimeout(() => { if (loading.value && current === sequence) showLoading.value = true }, 120)
  const params = new URLSearchParams({ limit: '50', folder: folder.value })
  if (accountId.value) params.set('account_id', String(accountId.value))
  if (unread.value) params.set('unread', 'true')
@@ -96,7 +103,7 @@ async function loadEmails(targetCursor = pageCursor.value) {
   syncSelection()
   if (pageDirty.value && !navigating.value) scheduleRefresh()
   return true
- } catch (err) { if (!controller.signal.aborted) error.value = errorMessage(err); return false } finally { if (current === sequence) loading.value = false }
+ } catch (err) { if (!controller.signal.aborted) error.value = errorMessage(err); return false } finally { if (current === sequence) { clearTimeout(loadingTimer); loading.value = false; showLoading.value = false } }
 }
 function syncSelection() {
  const available = new Set(emails.value.filter(email => !email.pending_action).map(email => email.id))
@@ -189,7 +196,17 @@ function connectionDetails(account: Account) {
  settings.value = 'account'; settingsAccount.value = account.id; sidebarOpen.value = false
 }
 const settingsAccount = ref<number | null>(null)
-function search() { activeRequest?.abort(); pageDirty.value = true; clearTimeout(searchTimer); searchTimer = setTimeout(filter, 250) }
+function search() {
+ if (composingSearch.value) return
+ activeRequest?.abort()
+ pageDirty.value = true
+ clearTimeout(searchTimer)
+ if (!query.value.trim()) {
+  filter()
+  return
+ }
+ searchTimer = setTimeout(filter, 150)
+}
 async function accountsChanged() { try { previousCursors.value = []; pageCursor.value = ''; await loadAccounts(); if (accountId.value && !accounts.value.some(a => a.id === accountId.value)) accountId.value = 0; await loadEmails(); void loadStats() } catch (err) { error.value = errorMessage(err) } }
 async function syncAccount(account: Account) {
  if (account.status === 'paused' || isAccountSyncing(account.id)) return
@@ -276,8 +293,24 @@ async function refreshMCP() { try { const actions = await request<Approval[]>('/
 async function changeNotificationPreference() {
  notificationFeedback.value = (await toggleNotifications()) ?? ''
 }
+async function toggleNoAuth() {
+ if (noAuthBusy.value) return
+ noAuthBusy.value = true
+ noAuthFeedback.value = ''
+ const next = !props.noAuth
+ try {
+  const result = await request<{ no_auth: boolean }>('/api/auth/no-auth', { method: 'POST', body: JSON.stringify({ enabled: next }) })
+  emit('noAuthChanged', result.no_auth)
+  noAuthFeedback.value = result.no_auth ? '已开启免密登录' : '已关闭免密登录'
+ } catch (err) {
+  noAuthFeedback.value = errorMessage(err)
+ } finally {
+  noAuthBusy.value = false
+ }
+}
 function openSettings() {
  notificationFeedback.value = ''
+ noAuthFeedback.value = ''
  settingsDialog.value?.showModal()
  sidebarOpen.value = false
 }
@@ -348,8 +381,8 @@ function startEvents() {
   try { const update = JSON.parse(event.data) as { account_id: number; status: string; last_error: string; mode?: string }; const account = accounts.value.find(a => a.id === update.account_id); if (account) { account.status = update.status; account.last_error = update.last_error } } catch { error.value = t('同步状态更新失败') }
  })
 }
-onMounted(async () => { statsTimer = setInterval(visibleStats, 15000); document.addEventListener('visibilitychange', visibleStats); void loadStats(); try { await loadAccounts(); await loadEmails(); startEvents() } catch (err) { error.value = errorMessage(err) } })
-onBeforeUnmount(() => { clearTimeout(searchTimer); clearTimeout(refreshTimer); clearTimeout(countRefreshTimer); clearInterval(statsTimer); document.removeEventListener('visibilitychange', visibleStats); statsRequest?.abort(); activeRequest?.abort(); events?.close() })
+onMounted(() => { statsTimer = setInterval(visibleStats, 15000); document.addEventListener('visibilitychange', visibleStats); void loadStats(); void loadAccounts().catch(err => { error.value = errorMessage(err) }); void loadEmails(); startEvents() })
+onBeforeUnmount(() => { clearTimeout(loadingTimer); clearTimeout(searchTimer); clearTimeout(refreshTimer); clearTimeout(countRefreshTimer); clearInterval(statsTimer); document.removeEventListener('visibilitychange', visibleStats); statsRequest?.abort(); activeRequest?.abort(); events?.close() })
 </script>
 <template>
  <div class="workspace">
@@ -373,13 +406,13 @@ onBeforeUnmount(() => { clearTimeout(searchTimer); clearTimeout(refreshTimer); c
       <button @click="openSettings"><Icon name="settings" /><span>{{ t('设置') }}</span></button>
       <button v-if="pendingApprovals" class="approval-shortcut" :aria-label="t('待审批') + ' · ' + pendingApprovals" @click="openMCP('approvals')"><span class="approval-badge">{{ pendingApprovals }}</span></button>
      </div>
-     <button class="logout-button" @click="emit('logout')"><Icon name="logout" /><span>{{ t('退出登录') }}</span></button>
+     <button v-if="!props.noAuth" class="logout-button" @click="emit('logout')"><Icon name="logout" /><span>{{ t('退出登录') }}</span></button>
     </nav>
    </div>
   </aside>
   <button v-if="sidebarOpen" class="sidebar-shade" :aria-label="t('关闭导航')" @click="sidebarOpen = false"></button>
   <section class="mail-workspace">
-   <header class="workspace-toolbar"><button class="mobile-menu icon-button" :aria-label="t('打开导航')" @click="sidebarOpen = !sidebarOpen">☰</button><label class="search-box"><Icon name="search" /><input v-model="query" type="search" maxlength="256" :placeholder="t('搜索主题、发件人或验证码')" :aria-label="t('搜索邮件')" @input="search"></label><button class="sync-button" :class="{ syncing }" :disabled="syncing || !accounts.length" :aria-busy="syncing" :aria-label="syncing ? t('同步中…') : t('同步')" :title="syncing ? t('同步中…') : t('同步')" @click="sync"><Icon name="refresh" /></button><span class="sync-progress" role="status"><template v-if="syncing">{{ t('同步中…') }}</template></span><ThemeSelect /><LanguageToggle /></header>
+   <header class="workspace-toolbar"><button class="mobile-menu icon-button" :aria-label="t('打开导航')" @click="sidebarOpen = !sidebarOpen">☰</button><label class="search-box"><Icon name="search" /><input v-model="query" type="search" maxlength="256" :placeholder="t('搜索主题、发件人或验证码')" :aria-label="t('搜索邮件')" @compositionstart="composingSearch = true" @compositionend="composingSearch = false; search()" @input="search"></label><button class="sync-button" :class="{ syncing }" :disabled="syncing || !accounts.length" :aria-busy="syncing" :aria-label="syncing ? t('同步中…') : t('同步')" :title="syncing ? t('同步中…') : t('同步')" @click="sync"><Icon name="refresh" /></button><span class="sync-progress" role="status"><template v-if="syncing">{{ t('同步中…') }}</template></span><ThemeSelect /><LanguageToggle /></header>
    <p v-if="notice" class="workspace-notice notice" role="status">{{ t(notice) }}</p>
    <div v-if="error" class="workspace-error error" role="alert">{{ t(error) }} <button class="text-button" @click="loadEmails()">{{ t("重试") }}</button></div>
    <div class="mail-columns" :class="{ 'has-selection': selected }">
@@ -421,9 +454,9 @@ onBeforeUnmount(() => { clearTimeout(searchTimer); clearTimeout(refreshTimer); c
       <button v-if="trashAccount" class="secondary" :disabled="clearingTrash" @click="emptyTrash">{{ t('清空废纸篓') }}</button>
       <small v-else>{{ t('选择一个邮箱后可清空废纸篓。') }}</small>
      </div>
-     <p v-if="loading && !emails.length" class="list-status" role="status">{{ t("正在加载邮件…") }}</p>
-     <div v-else-if="!emails.length" class="empty-list"><div class="empty-symbol">✉</div><h2>{{ accounts.length ? t('这里很安静') : t('从连接一个邮箱开始') }}</h2><p>{{ query ? t('没有找到匹配邮件，试试其他关键词。') : accounts.length ? t('暂无符合条件的邮件。你可以同步邮箱，或调整筛选条件。') : t('把工作与生活的来信，汇集在一个地方。') }}</p><button v-if="!accounts.length" class="primary" @click="settings = 'account'">{{ t("＋ 连接邮箱") }}</button></div>
-     <ul v-else class="email-items" :class="{ 'has-checked': selectedEmails.length > 0 }"><li v-for="email in emails" :key="email.id" class="email-row" :class="{ selected: selected?.id === email.id, checked: selectedSet.has(email.id) }"><label class="email-check" :title="t('选择邮件')"><input type="checkbox" :checked="selectedSet.has(email.id)" :disabled="batchBusy || !!email.pending_action" :aria-label="t('选择邮件') + ' · ' + (email.subject || t('（无主题）'))" @change="toggleSelect(email.id)"></label><button class="email-item" :class="{ selected: selected?.id === email.id, unread: !email.is_read }" @click="selected = email"><div class="email-item-top"><span class="sender">{{ email.from_name || email.from_addr || t('未知发件人') }}</span><time :datetime="new Date(email.date * 1000).toISOString()">{{ date(email.date) }}</time></div><div class="email-subject"><span v-if="!email.is_read" class="unread-dot"></span><strong>{{ email.subject || t('（无主题）') }}</strong><span v-if="email.has_attachments" :aria-label="t('有附件')">↧</span><span v-if="email.is_starred" :aria-label="t('已加星标')">★</span></div><p>{{ email.snippet || t('（暂无摘要）') }}</p><span v-if="email.pending_action" class="pending-label">{{ t("正在确认移动 · ") }}</span><span class="account-tag">{{ accountName(email.account_id) }}</span></button></li></ul>
+     <p v-if="showLoading && !emails.length" class="list-status" role="status">{{ t("正在加载邮件…") }}</p>
+     <div v-else-if="!loading && !emails.length" class="empty-list"><div class="empty-symbol">✉</div><h2>{{ accounts.length ? t('这里很安静') : t('从连接一个邮箱开始') }}</h2><p>{{ query ? t('没有找到匹配邮件，试试其他关键词。') : accounts.length ? t('暂无符合条件的邮件。你可以同步邮箱，或调整筛选条件。') : t('把工作与生活的来信，汇集在一个地方。') }}</p><button v-if="!accounts.length" class="primary" @click="settings = 'account'">{{ t("＋ 连接邮箱") }}</button></div>
+     <ul v-else-if="emails.length" class="email-items" :class="{ 'has-checked': selectedEmails.length > 0 }"><li v-for="email in emails" :key="email.id" class="email-row" :class="{ selected: selected?.id === email.id, checked: selectedSet.has(email.id) }"><label class="email-check" :title="t('选择邮件')"><input type="checkbox" :checked="selectedSet.has(email.id)" :disabled="batchBusy || !!email.pending_action" :aria-label="t('选择邮件') + ' · ' + (email.subject || t('（无主题）'))" @change="toggleSelect(email.id)"></label><button class="email-item" :class="{ selected: selected?.id === email.id, unread: !email.is_read }" @click="selected = email"><div class="email-item-top"><span class="sender">{{ email.from_name || email.from_addr || t('未知发件人') }}</span><time :datetime="new Date(email.date * 1000).toISOString()">{{ date(email.date) }}</time></div><div class="email-subject"><span v-if="!email.is_read" class="unread-dot"></span><strong>{{ email.subject || t('（无主题）') }}</strong><span v-if="email.has_attachments" :aria-label="t('有附件')">↧</span><span v-if="email.is_starred" :aria-label="t('已加星标')">★</span></div><p>{{ email.snippet || t('（暂无摘要）') }}</p><span v-if="email.pending_action" class="pending-label">{{ t("正在确认移动 · ") }}</span><span class="account-tag">{{ accountName(email.account_id) }}</span></button></li></ul>
      <nav v-if="total || previousCursors.length" class="mail-pagination" :aria-label="t('邮件分页')"><button class="secondary" :disabled="loading || navigating || pageDirty || !previousCursors.length" @click="movePage(false)">{{ t("上一页") }}</button><span><strong>{{ t("第 ") }}{{ previousCursors.length + 1 }}{{ t(" 页") }}</strong><small>{{ t("每页 50 封") }}</small></span><button class="secondary" :disabled="loading || navigating || pageDirty || !cursor" @click="movePage(true)">{{ t("下一页") }}</button></nav>
     </section>
     <section class="reader" :aria-label="t('邮件预览')">
@@ -455,6 +488,10 @@ onBeforeUnmount(() => { clearTimeout(searchTimer); clearTimeout(refreshTimer); c
      <button class="secondary" @click="openMCP('tokens')"><Icon name="code" /><span>{{ t('AI 与 MCP') }}</span></button>
      <button v-if="pendingApprovals" class="secondary" @click="openMCP('approvals')">{{ t('待审批') }} · {{ pendingApprovals }}</button>
     </div>
+    <button class="secondary" :aria-pressed="Boolean(props.noAuth)" :disabled="noAuthBusy" @click="toggleNoAuth">
+     <Icon name="key" /><span>{{ t('免密登录') }}</span><small>{{ props.noAuth ? t('已开启') : t('已关闭') }}</small>
+    </button>
+    <p v-if="noAuthFeedback" class="settings-notice" role="status">{{ t(noAuthFeedback) }}</p>
     <button class="secondary" @click="settingsDialog?.close(); passwordOpen = true"><Icon name="key" /><span>{{ t('修改登录密码') }}</span></button>
     <button class="secondary" @click="settingsDialog?.close(); logsOpen = true"><Icon name="code" /><span>{{ t('诊断日志') }}</span></button>
    </div>

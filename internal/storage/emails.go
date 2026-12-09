@@ -95,9 +95,8 @@ func (s *Store) ListEmails(ctx context.Context, q EmailQuery) (page EmailPage, r
 			args = append(args, like, like, like, like)
 		}
 	}
-	if err := s.DB.QueryRowContext(ctx, "SELECT COUNT(*) FROM emails e JOIN folders f ON f.id=e.folder_id WHERE "+strings.Join(clauses, " AND "), args...).Scan(&page.Total); err != nil {
-		return page, fmt.Errorf("storage count filtered emails: %w", err)
-	}
+	baseWhere := strings.Join(clauses, " AND ")
+	queryArgs := append([]interface{}(nil), args...)
 	if q.Cursor != "" {
 		data, err := base64.RawURLEncoding.DecodeString(q.Cursor)
 		if err != nil {
@@ -133,7 +132,8 @@ func (s *Store) ListEmails(ctx context.Context, q EmailQuery) (page EmailPage, r
 	if err := rows.Err(); err != nil {
 		return page, fmt.Errorf("storage email rows: %w", err)
 	}
-	if len(page.Emails) > q.Limit {
+	hasMore := len(page.Emails) > q.Limit
+	if hasMore {
 		page.Emails = page.Emails[:q.Limit]
 		last := page.Emails[len(page.Emails)-1]
 		data, err := json.Marshal(emailCursor{Date: last.Date, ID: last.ID})
@@ -141,6 +141,13 @@ func (s *Store) ListEmails(ctx context.Context, q EmailQuery) (page EmailPage, r
 			return page, fmt.Errorf("storage encode cursor: %w", err)
 		}
 		page.NextCursor = base64.RawURLEncoding.EncodeToString(data)
+	}
+	if q.Cursor == "" && !hasMore {
+		page.Total = int64(len(page.Emails))
+	} else {
+		if err := s.DB.QueryRowContext(ctx, "SELECT COUNT(*) FROM emails e JOIN folders f ON f.id=e.folder_id WHERE "+baseWhere, queryArgs...).Scan(&page.Total); err != nil {
+			return page, fmt.Errorf("storage count filtered emails: %w", err)
+		}
 	}
 	return page, nil
 }

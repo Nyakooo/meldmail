@@ -253,7 +253,7 @@ func (s *Service) Dialer(ctx context.Context, a storage.Account) (*proxy.Dialer,
 	if err != nil {
 		return nil, err
 	}
-	slog.InfoContext(ctx, "mail connection configured", "account_id", a.ID, "provider", a.Provider, "proxy_mode", mode)
+	slog.DebugContext(ctx, "mail connection configured", "account_id", a.ID, "provider", a.Provider, "proxy_mode", mode)
 	return proxy.New(mode, endpoint, global)
 }
 func (s *Service) openAccountIMAP(ctx context.Context, a storage.Account) (*imapclient.Client, error) {

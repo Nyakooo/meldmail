@@ -32,6 +32,16 @@ func TestLoad(t *testing.T) {
 	if _, err := Load(); err == nil {
 		t.Fatal("invalid boolean accepted")
 	}
+	t.Setenv("MELDMAIL_TRUST_PROXY", "")
+	t.Setenv("MELDMAIL_NO_AUTH", "true")
+	c, err = Load()
+	if err != nil || !c.NoAuth || !c.NoAuthSet {
+		t.Fatal("MELDMAIL_NO_AUTH not loaded", err)
+	}
+	t.Setenv("MELDMAIL_NO_AUTH", "invalid")
+	if _, err := Load(); err == nil {
+		t.Fatal("invalid no auth boolean accepted")
+	}
 }
 
 func TestHostProxyPort(t *testing.T) {

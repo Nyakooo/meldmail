@@ -64,7 +64,7 @@ func (s *Service) workerAccounts(ctx context.Context) ([]syncer.Account, error) 
 }
 func (s *Service) watchAccount(ctx context.Context, id int64, notify func()) (result error) {
 	started := time.Now()
-	slog.InfoContext(ctx, "mail operation started", "account_id", id, "operation", "watch")
+	slog.DebugContext(ctx, "mail operation started", "account_id", id, "operation", "watch")
 	defer func() { logMailOperation(ctx, id, "watch", started, result, -1) }()
 	a, err := s.Store.Account(ctx, id)
 	if err != nil {
@@ -121,7 +121,7 @@ func (s *Service) reconcileAccount(ctx context.Context, id int64) (result error)
 func (s *Service) workerStatus(ctx context.Context, id int64, mode string, cause error) error {
 	attrs := []slog.Attr{slog.Int64("account_id", id), slog.String("mode", mode)}
 	attrs = append(attrs, logging.Failure(cause)...)
-	level := slog.LevelInfo
+	level := slog.LevelDebug
 	if cause != nil {
 		level = slog.LevelWarn
 	}
@@ -144,19 +144,22 @@ func logMailOperation(ctx context.Context, id int64, operation string, started t
 		attrs = append(attrs, slog.Int("messages", count))
 	}
 	outcome := "success"
-	level := slog.LevelInfo
+	level := slog.LevelDebug
+	if count > 0 {
+		level = slog.LevelInfo
+	}
 	if cause != nil {
 		outcome = "failed"
 		level = slog.LevelWarn
 		if errors.Is(cause, context.Canceled) && ctx.Err() == context.Canceled {
 			outcome = "canceled"
-			level = slog.LevelInfo
+			level = slog.LevelDebug
 		} else if errors.Is(cause, syncer.ErrBusy) {
 			outcome = "busy"
-			level = slog.LevelInfo
+			level = slog.LevelDebug
 		} else if errors.Is(cause, syncer.ErrNoIdle) {
 			outcome = "polling"
-			level = slog.LevelInfo
+			level = slog.LevelDebug
 		}
 		attrs = append(attrs, logging.Failure(cause)...)
 	}

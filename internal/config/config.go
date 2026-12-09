@@ -14,6 +14,8 @@ type Config struct {
 	LogDir                      string
 	MasterKey                   []byte
 	TrustProxy                  bool
+	NoAuth                      bool
+	NoAuthSet                   bool
 }
 
 func Load() (Config, error) {
@@ -46,6 +48,13 @@ func Load() (Config, error) {
 		if err != nil {
 			return Config{}, fmt.Errorf("config trust proxy: %w", err)
 		}
+	}
+	if v := os.Getenv("MELDMAIL_NO_AUTH"); v != "" {
+		c.NoAuth, err = strconv.ParseBool(v)
+		if err != nil {
+			return Config{}, fmt.Errorf("config no auth: %w", err)
+		}
+		c.NoAuthSet = true
 	}
 	return c, nil
 }

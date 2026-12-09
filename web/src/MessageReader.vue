@@ -10,10 +10,12 @@ const props = defineProps<{ email: Email; accountName: string }>()
 const emit = defineEmits<{ back: []; purged: []; flags: [update: EmailUpdate]; compose: [action: ComposeAction] }>()
 const content = ref<EmailContent | null>(null)
 const loading = ref(false)
+const showLoading = ref(false)
 const busy = ref(false)
 const error = ref('')
 const actionError = ref('')
 let controller: AbortController | undefined
+let loadingTimer: ReturnType<typeof setTimeout> | undefined
 const bodyFrame = ref<HTMLIFrameElement | null>(null)
 const frameHeight = ref(0)
 const frameReady = ref(false)
@@ -91,13 +93,14 @@ async function change(change: { is_read?: boolean; is_starred?: boolean; archive
 async function load() {
  bodyObserver?.disconnect(); frameHeight.value = 0; frameReady.value = false; originalColors.value = false
  controller?.abort(); const active = new AbortController(); controller = active
- const id = props.email.id; loading.value = true; content.value = null; error.value = ''; actionError.value = ''
+ const id = props.email.id; loading.value = true; showLoading.value = false; content.value = null; error.value = ''; actionError.value = ''
+ clearTimeout(loadingTimer); loadingTimer = setTimeout(() => { if (loading.value && !active.signal.aborted) showLoading.value = true }, 120)
  try {
   const response = await request<EmailContent>(`/api/emails/${id}`, { signal: active.signal })
   if (active.signal.aborted) return
   content.value = response
   if (!props.email.is_read && !props.email.pending_action) void change({ is_read: true })
- } catch (err) { if (!active.signal.aborted) error.value = errorMessage(err) } finally { if (!active.signal.aborted) loading.value = false }
+ } catch (err) { if (!active.signal.aborted) error.value = errorMessage(err) } finally { if (!active.signal.aborted) { clearTimeout(loadingTimer); loading.value = false; showLoading.value = false } }
 }
 function composeAction(action: ComposeAction) { emit('compose', action) }
 function remove() { if (window.confirm(t('将这封邮件移到废纸篓？'))) void change({ delete: true }) }
@@ -111,7 +114,7 @@ async function purge() {
 }
 function size(bytes: number) { return bytes >= 1048576 ? `${(bytes / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(bytes / 1024))} KB` }
 watch(() => [props.email.id, props.email.folder_id, props.email.uid], load, { immediate: true })
-onBeforeUnmount(() => { controller?.abort(); bodyObserver?.disconnect() })
+onBeforeUnmount(() => { clearTimeout(loadingTimer); controller?.abort(); bodyObserver?.disconnect() })
 </script>
 <template>
  <header class="reader-toolbar">
@@ -137,7 +140,7 @@ onBeforeUnmount(() => { controller?.abort(); bodyObserver?.disconnect() })
    <time :datetime="new Date(email.date * 1000).toISOString()">{{ new Date(email.date * 1000).toLocaleString(locale === 'zh' ? 'zh-CN' : 'en-US') }}</time>
   </div>
   <p v-if="email.pending_action" class="pending-status" role="status">{{ t("移动已提交，正在确认服务商结果；邮件保留在此列表。") }}</p><p v-if="actionError" class="error" role="alert">{{ t(actionError) }}</p>
-  <p v-if="loading" class="list-status" role="status">{{ t("正在读取邮件…") }}</p>
+  <p v-if="showLoading" class="list-status" role="status">{{ t("正在读取邮件…") }}</p>
   <div v-else-if="error" class="message-error"><p class="error" role="alert">{{ t(error) }}</p><button class="secondary" @click="load">{{ t("重新读取") }}</button></div>
   <template v-else-if="content">
    <div v-if="content.cached || (dark && content.html)" class="reader-body-tools">

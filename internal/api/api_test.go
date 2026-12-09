@@ -85,3 +85,49 @@ func TestLoginSession(t *testing.T) {
 		t.Fatal("cross-origin accepted")
 	}
 }
+
+func TestNoAuthMode(t *testing.T) {
+	s, err := storage.Open(context.Background(), filepath.Join(t.TempDir(), "noauth.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := s.DB.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	if err := s.PutSetting(context.Background(), "no_auth", "true"); err != nil {
+		t.Fatal(err)
+	}
+	h, err := New(s, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := func(method, path, body string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(method, path, strings.NewReader(body))
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w
+	}
+	if w := request("GET", "/api/auth/me", ""); w.Code != 200 || !strings.Contains(w.Body.String(), `"no_auth":true`) {
+		t.Fatalf("expected no_auth=true, got %d %s", w.Code, w.Body.String())
+	}
+	if w := request("GET", "/api/stats", ""); w.Code == 401 {
+		t.Fatalf("expected protected endpoint to pass auth in no_auth mode, got 401")
+	}
+	if w := request("POST", "/api/auth/no-auth", `{"enabled":false}`); w.Code != 400 {
+		t.Fatalf("expected error disabling no_auth without password, got %d", w.Code)
+	}
+	if w := request("POST", "/api/auth/password", `{"current_password":"","new_password":"password"}`); w.Code != 200 {
+		t.Fatalf("expected setting initial password in no_auth mode to succeed, got %d %s", w.Code, w.Body.String())
+	}
+	if w := request("POST", "/api/auth/no-auth", `{"enabled":false}`); w.Code != 200 {
+		t.Fatalf("expected disabling no_auth with password to succeed, got %d %s", w.Code, w.Body.String())
+	}
+	if w := request("GET", "/api/auth/me", ""); w.Code != 401 {
+		t.Fatalf("expected 401 after disabling no_auth, got %d", w.Code)
+	}
+	if w := request("POST", "/api/auth/login", `{"password":"password"}`); w.Code != 200 {
+		t.Fatalf("expected login with newly set password to succeed, got %d %s", w.Code, w.Body.String())
+	}
+}

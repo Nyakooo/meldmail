@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nyakooo/meldmail/internal/logging"
@@ -40,6 +41,7 @@ type Server struct {
 	trust          bool
 	mu             sync.Mutex
 	authMu         sync.Mutex
+	noAuth         atomic.Bool
 	configRequests chan struct{}
 	sessionChanged chan struct{}
 	sessions       map[[32]byte]time.Time
@@ -52,6 +54,9 @@ func New(store *storage.Store, trust bool, mailService *mail.Service, logs ...*l
 		return nil, fmt.Errorf("api assets: %w", err)
 	}
 	s := &Server{observer: observe.New(), mail: mailService, store: store, trust: trust, sessions: make(map[[32]byte]time.Time), attempts: make(map[string]attempt), sessionChanged: make(chan struct{}), configRequests: make(chan struct{}, 1)}
+	if v, err := store.Setting(context.Background(), "no_auth"); err == nil && v == "true" {
+		s.noAuth.Store(true)
+	}
 	if mailService != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -65,12 +70,13 @@ func New(store *storage.Store, trust bool, mailService *mail.Service, logs ...*l
 	mux.HandleFunc("POST /api/auth/login", s.login)
 	mux.HandleFunc("POST /api/auth/logout", s.logout)
 	mux.HandleFunc("POST /api/auth/password", s.changePassword)
+	mux.HandleFunc("POST /api/auth/no-auth", s.setNoAuth)
 	mux.HandleFunc("GET /api/auth/me", func(w http.ResponseWriter, r *http.Request) {
 		if !s.authenticated(r) {
 			http.Error(w, "unauthorized", 401)
 			return
 		}
-		writeJSON(w, map[string]bool{"authenticated": true})
+		writeJSON(w, map[string]bool{"authenticated": true, "no_auth": s.noAuth.Load()})
 	})
 	s.accountRoutes(mux)
 	mux.HandleFunc("GET /api/stats", s.protected(s.stats))
@@ -125,6 +131,12 @@ func (s *Server) authenticated(r *http.Request) bool {
 	return ok
 }
 func (s *Server) authSession(r *http.Request) (<-chan struct{}, bool) {
+	if s.noAuth.Load() {
+		s.mu.Lock()
+		changed := s.sessionChanged
+		s.mu.Unlock()
+		return changed, true
+	}
 	c, err := r.Cookie("meldmail_session")
 	if err != nil {
 		return nil, false
