@@ -6,7 +6,7 @@ import { ref, reactive, computed, nextTick, onMounted, onBeforeUnmount } from 'v
 import type { Account, Diagnostic } from './types'
 import { request, errorMessage } from './http'
 const props = defineProps<{ accounts: Account[]; initialAccountId?: number | null; section: 'account' | 'transfer' | 'proxy' }>()
-const emit = defineEmits<{ close: []; changed: [] }>()
+const emit = defineEmits<{ close: []; changed: [removedId?: number] }>()
 const panel = ref<HTMLElement | null>(null)
 const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null
 const editing = ref<number | null>(null)
@@ -93,7 +93,7 @@ async function test() {
 }
 async function remove(account: Account) {
  if (!window.confirm(t('删除邮箱确认').replace('{email}',account.email))) return
- await action(async () => { await request<void>(`/api/accounts/${account.id}`, { method: 'DELETE' }); if (editing.value === account.id) reset(); emit('changed') })
+ await action(async () => { await request<void>(`/api/accounts/${account.id}`, { method: 'DELETE' }); if (editing.value === account.id) reset(); emit('changed', account.id) })
 }
 async function refreshProxy() {
  try { const data = await request<{ url: string; managed: boolean }>('/api/settings/proxy'); currentProxy.value = data.url; proxyManaged.value = data.managed }

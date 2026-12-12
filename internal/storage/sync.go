@@ -7,6 +7,13 @@ import (
 	"time"
 )
 
+const (
+	MaxSubjectBytes     = 8192
+	MaxFromNameBytes    = 2048
+	MaxFromAddrBytes    = 1024
+	MaxAddressListBytes = 65536
+)
+
 type Folder struct {
 	ID, AccountID        int64
 	Name, Role           string
@@ -77,7 +84,7 @@ func (s *Store) SaveMetadata(ctx context.Context, f Folder, e Email) (result Ema
 	if len(r) > 500 {
 		e.Snippet = string(r[:500])
 	}
-	if len(e.Subject) > 8192 || len(e.FromName) > 2048 || len(e.FromAddr) > 1024 || len(e.ToAddrs) > 65536 || len(e.CCAddrs) > 65536 {
+	if len(e.Subject) > MaxSubjectBytes || len(e.FromName) > MaxFromNameBytes || len(e.FromAddr) > MaxFromAddrBytes || len(e.ToAddrs) > MaxAddressListBytes || len(e.CCAddrs) > MaxAddressListBytes {
 		return Email{}, fmt.Errorf("storage: oversized metadata")
 	}
 	tx, err := s.DB.BeginTx(ctx, nil)

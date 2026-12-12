@@ -23,10 +23,16 @@ func (s *Service) EmptyTrash(ctx context.Context, accountID int64) error {
 	return s.purgeTrash(ctx, accountID, 0)
 }
 
-func (s *Service) PurgeEmails(ctx context.Context, ids []int64) error {
+type PurgeResult struct {
+	Removed []int64 `json:"removed"`
+	Skipped int     `json:"skipped"`
+}
+
+func (s *Service) PurgeEmails(ctx context.Context, ids []int64) (PurgeResult, error) {
+	var result PurgeResult
 	unique, ok := storage.UniquePositiveIDs(ids, 100)
 	if !ok {
-		return storage.ErrInvalidQuery
+		return result, storage.ErrInvalidQuery
 	}
 	type folderBatch struct {
 		folder   storage.Folder
@@ -44,13 +50,14 @@ func (s *Service) PurgeEmails(ctx context.Context, ids []int64) error {
 	for _, id := range unique {
 		email, _, folder, err := s.emailSource(ctx, id)
 		if errors.Is(err, sql.ErrNoRows) {
+			result.Skipped++
 			continue
 		}
 		if err != nil {
-			return err
+			return result, err
 		}
 		if folder.Role != "trash" || strings.EqualFold(folder.Name, "INBOX") {
-			return storage.ErrInvalidQuery
+			return result, storage.ErrInvalidQuery
 		}
 		targetSet[id] = struct{}{}
 		ab := byAccount[email.AccountID]
@@ -69,33 +76,33 @@ func (s *Service) PurgeEmails(ctx context.Context, ids []int64) error {
 		fb.emailIDs = append(fb.emailIDs, email.ID)
 	}
 	if len(targetSet) == 0 {
-		return sql.ErrNoRows
+		return result, sql.ErrNoRows
 	}
 	actions, err := s.Store.FlagActions(ctx)
 	if err != nil {
-		return err
+		return result, err
 	}
 	for _, action := range actions {
 		if !action.BlocksPurge() {
 			continue
 		}
 		if _, targeted := targetSet[action.EmailID]; targeted {
-			return storage.ErrActionPending
+			return result, storage.ErrActionPending
 		}
 	}
 	for _, accountID := range accountOrder {
 		ab := byAccount[accountID]
-		if err := s.purgeAccountTrashBatch(ctx, accountID, ab.folderOrder, func(fid int64) (storage.Folder, []uint32, []int64) {
+		if err := s.purgeAccountTrashBatch(ctx, accountID, &result, ab.folderOrder, func(fid int64) (storage.Folder, []uint32, []int64) {
 			fb := ab.folders[fid]
 			return fb.folder, fb.uids, fb.emailIDs
 		}); err != nil {
-			return err
+			return result, err
 		}
 	}
-	return nil
+	return result, nil
 }
 
-func (s *Service) purgeAccountTrashBatch(ctx context.Context, accountID int64, folderOrder []int64, lookup func(int64) (storage.Folder, []uint32, []int64)) (result error) {
+func (s *Service) purgeAccountTrashBatch(ctx context.Context, accountID int64, progress *PurgeResult, folderOrder []int64, lookup func(int64) (storage.Folder, []uint32, []int64)) (result error) {
 	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
 	leave, err := s.pausePrefetch(ctx)
@@ -138,6 +145,7 @@ func (s *Service) purgeAccountTrashBatch(ctx context.Context, accountID int64, f
 		if err := s.Store.RemoveTrashMetadataBatch(ctx, accountID, folder.Name, validity, uids); err != nil {
 			return err
 		}
+		progress.Removed = append(progress.Removed, emailIDs...)
 		payload := map[string]interface{}{"account_id": accountID, "email_id": int64(0), "email_ids": emailIDs}
 		if len(emailIDs) == 1 {
 			payload = map[string]interface{}{"account_id": accountID, "email_id": emailIDs[0]}

@@ -121,6 +121,9 @@ func TestBodyCacheByteBudget(t *testing.T) {
 	if _, hit, err := s.Body(ctx, 1, "v1"); err != nil || hit {
 		t.Fatal("oldest body was retained", err)
 	}
+	if targets, err := s.BodyPrefetchTargets(ctx); err != nil || len(targets) != 0 {
+		t.Fatalf("prefetch would redownload evicted unread bodies: %v %v", targets, err)
+	}
 }
 func TestBodyCacheEntryBudgetAndAccessOrder(t *testing.T) {
 	s, a, f, e := cachedBodyFixture(t)
@@ -219,7 +222,7 @@ func TestBodyPrefetchTargetsPrioritizesAndCoversReadAndArchive(t *testing.T) {
 	if len(targets) != 3 || targets[0].EmailID != unreadInbox.ID || targets[1].EmailID != readInbox.ID || targets[2].EmailID != archivedEmail.ID {
 		t.Fatalf("unexpected prefetch priority order: %+v", targets)
 	}
-	// When cache usage reaches entry cap, only unread inbox emails remain eligible.
+	// A full cache must not recycle the oldest entry through background prefetch.
 	if _, err := s.DB.ExecContext(ctx, `WITH RECURSIVE n(x) AS (SELECT 100 UNION ALL SELECT x+1 FROM n WHERE x<?)
 	 INSERT INTO emails(account_id,folder_id,uid,is_read,date,created_at) SELECT ?,?,x,1,0,0 FROM n`, 100+BodyCacheEntries-1, a.ID, archive.ID); err != nil {
 		t.Fatal(err)
@@ -232,7 +235,7 @@ func TestBodyPrefetchTargetsPrioritizesAndCoversReadAndArchive(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(targets) != 1 || targets[0].EmailID != unreadInbox.ID {
-		t.Fatalf("expected only unread inbox when cache is full: %+v", targets)
+	if len(targets) != 0 {
+		t.Fatalf("unexpected prefetch when cache is full: %+v", targets)
 	}
 }

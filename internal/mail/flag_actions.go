@@ -3,6 +3,7 @@ package mail
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -14,6 +15,7 @@ import (
 	"github.com/nyakooo/meldmail/internal/mail/imapclient"
 	"github.com/nyakooo/meldmail/internal/mail/syncer"
 	"github.com/nyakooo/meldmail/internal/proxy"
+	"github.com/nyakooo/meldmail/internal/sse"
 	"github.com/nyakooo/meldmail/internal/storage"
 )
 
@@ -78,23 +80,41 @@ func (s *Service) publishPendingFlags(emails []storage.Email, change storage.Fla
 }
 
 func (s *Service) publishCompletedFlags(events []flagEvent) error {
-	if len(events) == 0 {
+	const envelope = len(`{"updates":[]}`)
+	batch := make([]json.RawMessage, 0, 50)
+	size := envelope
+	for _, event := range events {
+		var payload any = struct {
+			ID        int64 `json:"id"`
+			IsRead    bool  `json:"is_read"`
+			IsStarred bool  `json:"is_starred"`
+			Pending   bool  `json:"pending"`
+		}{event.ID, event.IsRead, event.IsStarred, false}
+		if event.Archived || event.Deleted || event.Restored {
+			event.Email = listEventEmail(event.Email)
+			payload = event
+		}
+		if len(events) == 1 {
+			return s.Events.Publish("flag_updated", payload)
+		}
+		data, err := json.Marshal(payload)
+		if err != nil {
+			return fmt.Errorf("mail encode flag update: %w", err)
+		}
+		if len(batch) > 0 && (len(batch) == cap(batch) || size+len(batch)+len(data) > sse.MaxEventBytes) {
+			if err := s.Events.Publish("flag_updated", map[string]any{"updates": batch}); err != nil {
+				return err
+			}
+			batch = batch[:0]
+			size = envelope
+		}
+		batch = append(batch, data)
+		size += len(data)
+	}
+	if len(batch) == 0 {
 		return nil
 	}
-	if len(events) == 1 {
-		return s.Events.Publish("flag_updated", events[0])
-	}
-	const chunkSize = 50
-	for start := 0; start < len(events); start += chunkSize {
-		end := start + chunkSize
-		if end > len(events) {
-			end = len(events)
-		}
-		if err := s.Events.Publish("flag_updated", map[string]interface{}{"updates": events[start:end]}); err != nil {
-			return err
-		}
-	}
-	return nil
+	return s.Events.Publish("flag_updated", map[string]any{"updates": batch})
 }
 
 func (s *Service) RunBackground(ctx context.Context) error {
@@ -384,7 +404,7 @@ func (s *Service) recordFlagFailure(ctx context.Context, action storage.FlagActi
 				return readErr
 			}
 			if readErr == nil {
-				if pubErr := s.Events.Publish("new_email", e); pubErr != nil {
+				if pubErr := s.Events.Publish("new_email", listEventEmail(e)); pubErr != nil {
 					return pubErr
 				}
 			}

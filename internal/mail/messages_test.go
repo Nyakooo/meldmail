@@ -144,6 +144,10 @@ func TestReadSanitizeAndDecodeAttachment(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	large := SendInput{AccountID: a.ID, Action: "forward", EmailID: e.ID, To: []string{"recipient@example.com"}, Text: strings.Repeat("x", int(imapclient.MaxBodyBytes))}
+	if err := service.Send(ctx, large); !errors.Is(err, imapclient.ErrBodyTooLarge) || len(deliveries) != 0 {
+		t.Errorf("forward must reject oversized combined body before SMTP: %v", err)
+	}
 	for _, action := range []string{"send", "reply", "forward"} {
 		input := SendInput{AccountID: a.ID, Action: action, EmailID: e.ID, Text: "A new message"}
 		if action != "reply" {

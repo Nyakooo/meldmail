@@ -266,7 +266,7 @@ func (s *Server) call(ctx context.Context, token storage.MCPToken, definition to
 					return nil, fmt.Errorf("mcp queue batch flags: %w", err)
 				}
 				completed = true
-				output = map[string]interface{}{"status": "queued", "count": len(emails)}
+				output = map[string]interface{}{"status": "queued", "count": len(emails), "skipped": len(unique) - len(emails)}
 			} else {
 				if input.EmailID < 1 {
 					return nil, ErrInvalid
@@ -321,11 +321,7 @@ func (s *Server) call(ctx context.Context, token storage.MCPToken, definition to
 				return nil, ErrInvalid
 			}
 			if input.Subject == "" {
-				prefix := "Re: "
-				if input.Action == "forward" {
-					prefix = "Fwd: "
-				}
-				input.Subject = prefix + original.Subject
+				input.Subject = mail.DefaultSubject(input.Action, original.Subject)
 			}
 			if input.Action == "reply" && len(input.To) == 0 {
 				input.To = []string{original.FromAddr}

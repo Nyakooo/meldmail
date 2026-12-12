@@ -207,8 +207,8 @@ func TestBatchFlagAndPurgeActions(t *testing.T) {
 	if err := service.ProcessFlagActions(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if err := service.PurgeEmails(ctx, ids[:2]); err != nil {
-		t.Fatal(err)
+	if result, err := service.PurgeEmails(ctx, []int64{ids[0], ids[1], 999999}); err != nil || len(result.Removed) != 2 || result.Skipped != 1 {
+		t.Fatalf("purge result=%+v err=%v", result, err)
 	}
 	trash, err = store.ListEmails(ctx, storage.EmailQuery{Folder: "trash"})
 	if err != nil || trash.Total != 1 {

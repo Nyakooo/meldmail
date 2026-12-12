@@ -221,19 +221,16 @@ func (s *Store) QueueFlagsBatch(ctx context.Context, ids []int64, change FlagCha
 	}()
 	queueCount := -1
 	updated = make([]Email, 0, len(unique))
-	skipped := 0
 	pendingBlocked := 0
 	for _, id := range unique {
 		e, err := scanEmail(tx.QueryRowContext(ctx, "SELECT "+emailColumns+" FROM emails e JOIN folders f ON f.id=e.folder_id WHERE e.id=?", id))
 		if errors.Is(err, sql.ErrNoRows) {
-			skipped++
 			continue
 		}
 		if err != nil {
 			return nil, err
 		}
 		if !validFolderChange(e, change) || (change.Archive && e.FolderRole == "archive") || (change.Restore && e.FolderRole == "inbox") {
-			skipped++
 			continue
 		}
 		queued, err := enqueueFlagTx(ctx, tx, e, change, &queueCount)

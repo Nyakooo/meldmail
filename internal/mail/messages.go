@@ -15,6 +15,7 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/microcosm-cc/bluemonday"
 	"github.com/nyakooo/meldmail/internal/mail/imapclient"
@@ -257,11 +258,27 @@ type SendInput struct {
 	EmailID   int64    `json:"email_id,omitempty"`
 }
 
+// DefaultSubject reserves room for the prefix without splitting a UTF-8 character.
+func DefaultSubject(action, original string) string {
+	prefix := "Re: "
+	if action == "forward" {
+		prefix = "Fwd: "
+	}
+	limit := storage.MaxSubjectBytes - len(prefix)
+	if len(original) > limit {
+		for limit > 0 && !utf8.RuneStart(original[limit]) {
+			limit--
+		}
+		original = original[:limit]
+	}
+	return prefix + original
+}
+
 func NormalizeSend(input SendInput) (SendInput, error) {
 	if input.Action == "" {
 		input.Action = "send"
 	}
-	if input.AccountID < 1 || input.Action != "send" && input.Action != "reply" && input.Action != "forward" || input.Action != "send" && input.EmailID < 1 || len(input.To)+len(input.CC) > 100 || len(input.Subject) > 8192 || !smtpclient.ValidateHeader(input.Subject) || int64(len(input.Text)+len(input.HTML)) > imapclient.MaxBodyBytes {
+	if input.AccountID < 1 || input.Action != "send" && input.Action != "reply" && input.Action != "forward" || input.Action != "send" && input.EmailID < 1 || len(input.To)+len(input.CC) > 100 || len(input.Subject) > storage.MaxSubjectBytes || !smtpclient.ValidateHeader(input.Subject) || int64(len(input.Text)+len(input.HTML)) > imapclient.MaxBodyBytes {
 		return input, ErrInvalidMessage
 	}
 	if input.Action != "reply" && len(input.To) == 0 {
@@ -306,12 +323,12 @@ func (s *Service) Send(ctx context.Context, input SendInput) (result error) {
 		if original.AccountID != account.ID {
 			return ErrInvalidMessage
 		}
+		if message.Subject == "" {
+			message.Subject = DefaultSubject(input.Action, original.Subject)
+		}
 		if input.Action == "reply" {
 			if len(message.To) == 0 {
 				message.To = []string{original.FromAddr}
-			}
-			if message.Subject == "" {
-				message.Subject = "Re: " + original.Subject
 			}
 			if original.MessageID != "" {
 				id := "<" + strings.Trim(original.MessageID, "<>") + ">"
@@ -322,9 +339,6 @@ func (s *Service) Send(ctx context.Context, input SendInput) (result error) {
 				message.References = id
 			}
 		} else {
-			if message.Subject == "" {
-				message.Subject = "Fwd: " + original.Subject
-			}
 			source, err := s.Read(ctx, original.ID)
 			if err != nil {
 				return err
@@ -334,7 +348,11 @@ func (s *Service) Send(ctx context.Context, input SendInput) (result error) {
 				text = html.UnescapeString(bluemonday.StrictPolicy().Sanitize(source.HTML))
 			}
 			message.HTML = ""
-			message.Text = input.Text + "\n\n---------- Forwarded message ----------\nFrom: " + original.FromAddr + "\nSubject: " + original.Subject + "\n\n" + text
+			header := "\n\n---------- Forwarded message ----------\nFrom: " + original.FromAddr + "\nSubject: " + original.Subject + "\n\n"
+			if int64(len(input.Text)+len(header)+len(text)) > imapclient.MaxBodyBytes {
+				return imapclient.ErrBodyTooLarge
+			}
+			message.Text = input.Text + header + text
 			for _, part := range source.Attachments {
 				part := part
 				filename := path.Base(strings.ReplaceAll(part.Filename, "\\", "/"))

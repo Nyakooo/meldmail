@@ -154,10 +154,14 @@ func TestBatchEmailAndApprovalAPI(t *testing.T) {
 	}
 	id1 := strconv.FormatInt(e1.ID, 10)
 	id2 := strconv.FormatInt(e2.ID, 10)
-	payload := `{"ids":[` + id1 + `,` + id2 + `],"is_read":true,"archive":true}`
+	payload := `{"ids":[` + id1 + `,` + id2 + `,999999,999999],"is_read":true,"archive":true}`
 	w := post("/api/emails/batch", payload, cookie)
 	if w.Code != 202 {
 		t.Fatalf("expected 202 from batch flags, got %d: %s", w.Code, w.Body.String())
+	}
+	var batch struct{ Count, Skipped int }
+	if err := json.Unmarshal(w.Body.Bytes(), &batch); err != nil || batch.Count != 2 || batch.Skipped != 1 {
+		t.Fatalf("batch totals: %+v err=%v", batch, err)
 	}
 	// Second move on same emails must return 409 conflict.
 	if w := post("/api/emails/batch", `{"ids":[`+id1+`],"delete":true}`, cookie); w.Code != 409 {

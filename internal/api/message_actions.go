@@ -112,7 +112,9 @@ func (s *Server) sendEmail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.mail.Send(r.Context(), input); err != nil {
-		if errors.Is(err, mail.ErrInvalidMessage) {
+		if errors.Is(err, imapclient.ErrBodyTooLarge) {
+			http.Error(w, "转发正文超过 5 MiB，请缩短附言或另行发送", http.StatusRequestEntityTooLarge)
+		} else if errors.Is(err, mail.ErrInvalidMessage) {
 			messageError(w, err)
 		} else {
 			http.Error(w, "SMTP delivery failed; check connection and credentials", 502)
@@ -169,18 +171,19 @@ func (s *Server) changeFlagsBatch(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid flag change", 400)
 		return
 	}
-	if _, ok := storage.UniquePositiveIDs(body.IDs, 100); !ok {
+	unique, ok := storage.UniquePositiveIDs(body.IDs, 100)
+	if !ok {
 		http.Error(w, "invalid email IDs", 400)
 		return
 	}
-	emails, err := s.mail.ChangeFlagsBatch(r.Context(), body.IDs, change)
+	emails, err := s.mail.ChangeFlagsBatch(r.Context(), unique, change)
 	if err != nil {
 		flagActionError(w, err)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(202)
-	writeJSON(w, map[string]interface{}{"status": "pending", "emails": emails, "count": len(emails)})
+	writeJSON(w, map[string]interface{}{"status": "pending", "emails": emails, "count": len(emails), "skipped": len(unique) - len(emails)})
 }
 
 func flagActionError(w http.ResponseWriter, err error) {

@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nyakooo/meldmail/internal/mail"
 	"github.com/nyakooo/meldmail/internal/storage"
@@ -59,6 +60,15 @@ func TestConfigTransferRoutes(t *testing.T) {
 		t.Fatal(login.Code)
 	}
 	cookie := login.Result().Cookies()[0]
+	for _, tc := range []struct{ password, want string }{
+		{"short", "配置密码至少 12 个字符"},
+		{"configuration passphrase", "可导出 1 至 100 个邮箱配置"},
+	} {
+		w := request("/api/accounts/export", `{"password":"`+tc.password+`"}`, cookie)
+		if w.Code != 400 || !strings.Contains(w.Body.String(), tc.want) {
+			t.Errorf("unexpected export validation: %d %s", w.Code, w.Body.String())
+		}
+	}
 	saved := request("/api/accounts", `{"email":"fixture@gmail.com","provider":"gmail","password":"existing-authorization","status":"paused"}`, cookie)
 	if saved.Code != 201 {
 		t.Fatal(saved.Code, saved.Body.String())
@@ -96,5 +106,19 @@ func TestConfigTransferRoutes(t *testing.T) {
 	busy := httptest.NewRecorder()
 	if server.configTransferSlot(busy) || busy.Code != 429 {
 		t.Fatal("unbounded config concurrency")
+	}
+}
+
+func TestExpiredConfigTransfer(t *testing.T) {
+	server := &Server{configRequests: make(chan struct{}, 1), mail: &mail.Service{}}
+	ctx, cancel := context.WithDeadline(context.Background(), time.Unix(1, 0))
+	defer cancel()
+	for _, handler := range []http.HandlerFunc{server.exportConfig, server.importConfig} {
+		r := httptest.NewRequestWithContext(ctx, http.MethodPost, "/", strings.NewReader(`{}`))
+		w := httptest.NewRecorder()
+		handler(w, r)
+		if w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), "超时") {
+			t.Errorf("expected timeout, got %d %s", w.Code, w.Body.String())
+		}
 	}
 }

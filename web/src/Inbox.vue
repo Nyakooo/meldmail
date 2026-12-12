@@ -98,7 +98,7 @@ async function loadEmails(targetCursor = pageCursor.value) {
  if (targetCursor) params.set('cursor', targetCursor)
  try {
   const page = await request<EmailPage>(`/api/emails?${params}`, { signal: controller.signal })
-  if (current !== sequence) return false
+  if (controller.signal.aborted || current !== sequence) return false
   emails.value = page.emails; cursor.value = page.next_cursor; pageCursor.value = targetCursor; total.value = page.total ?? page.emails.length; pageDirty.value = revision !== eventRevision
   syncSelection()
   if (pageDirty.value && !navigating.value) scheduleRefresh()
@@ -122,7 +122,7 @@ async function batchFlags(change: { is_read?: boolean; is_starred?: boolean; arc
  const targets = selectedEmails.value
  if (!targets.length || batchBusy.value) return
  if (change.delete && !window.confirm(t('将选中的 {count} 封邮件移到废纸篓？').replace('{count}', String(targets.length)))) return
- batchBusy.value = true; error.value = ''
+ batchBusy.value = true; error.value = ''; notice.value = ''
  try {
   const ids = targets.map(email => email.id)
   const response = await request<{ emails: Email[] }>('/api/emails/batch', { method: 'POST', body: JSON.stringify({ ids, ...change }) })
@@ -130,8 +130,9 @@ async function batchFlags(change: { is_read?: boolean; is_starred?: boolean; arc
   response.emails.forEach(email => {
    applyFlags({ ...email, pending_action: pendingAction ?? email.pending_action, archived: change.archive, deleted: change.delete, restored: change.restore, pending: true })
   })
-  if (change.archive || change.delete || change.restore) clearSelection()
-  else syncSelection()
+  const queued = response.emails.length
+  notice.value = t('已排队 {count} 封，跳过 {skipped} 封。').replace('{count}', String(queued)).replace('{skipped}', String(ids.length - queued))
+  syncSelection()
   void loadStats()
  } catch (err) { error.value = errorMessage(err) } finally { batchBusy.value = false }
 }
@@ -139,17 +140,24 @@ async function batchPurge() {
  const targets = selectedEmails.value
  if (!targets.length || batchBusy.value || folder.value !== 'trash') return
  if (!window.confirm(t('永久删除选中的 {count} 封邮件？删除后无法恢复。').replace('{count}', String(targets.length)))) return
- batchBusy.value = true; error.value = ''
+ batchBusy.value = true; error.value = ''; notice.value = ''
  try {
   const ids = targets.map(email => email.id)
-  await request<void>('/api/emails/purge', { method: 'POST', body: JSON.stringify({ ids }) })
-  const removed = new Set(ids)
+  const result = await request<{ removed: number[]; skipped: number } | undefined>('/api/emails/purge', { method: 'POST', body: JSON.stringify({ ids }) })
+  const removed = new Set(result?.removed ?? ids)
+  const skipped = result?.skipped ?? 0
+  notice.value = t('已永久删除 {count} 封，跳过 {skipped} 封，未确认 {unknown} 封。')
+   .replace('{count}', String(removed.size)).replace('{skipped}', String(skipped)).replace('{unknown}', String(ids.length - removed.size - skipped))
   emails.value = emails.value.filter(email => !removed.has(email.id))
   if (selected.value && removed.has(selected.value.id)) selected.value = null
   clearSelection()
   void loadEmails()
   void loadStats()
- } catch (err) { error.value = errorMessage(err) } finally { batchBusy.value = false; syncSelection() }
+ } catch (err) {
+  await loadEmails()
+  error.value = errorMessage(err)
+  void loadStats()
+ } finally { batchBusy.value = false; syncSelection() }
 }
 const clearingTrash = ref(false)
 const trashAccount = computed(() => accounts.value.find(a => a.id === accountId.value)
@@ -164,7 +172,13 @@ async function emptyTrash() {
   void loadStats()
  } catch (err) { error.value = errorMessage(err) } finally { clearingTrash.value = false }
 }
-function filter() { previousCursors.value = []; pageCursor.value = ''; selected.value = null; clearSelection(); sidebarOpen.value = false; void loadEmails() }
+function resetPage() {
+ clearTimeout(searchTimer)
+ activeRequest?.abort()
+ previousCursors.value = []; pageCursor.value = ''; cursor.value = ''
+ emails.value = []; total.value = 0; selected.value = null; clearSelection()
+}
+function filter() { resetPage(); sidebarOpen.value = false; void loadEmails() }
 async function movePage(next: boolean) {
  if (loading.value || navigating.value || pageDirty.value || (next ? !cursor.value : !previousCursors.value.length)) return
  const oldCursor = pageCursor.value
@@ -198,16 +212,29 @@ function connectionDetails(account: Account) {
 const settingsAccount = ref<number | null>(null)
 function search() {
  if (composingSearch.value) return
- activeRequest?.abort()
+ resetPage()
  pageDirty.value = true
- clearTimeout(searchTimer)
- if (!query.value.trim()) {
-  filter()
-  return
- }
- searchTimer = setTimeout(filter, 150)
+ if (query.value.trim()) searchTimer = setTimeout(() => { void loadEmails() }, 150)
+ else void loadEmails()
 }
-async function accountsChanged() { try { previousCursors.value = []; pageCursor.value = ''; await loadAccounts(); if (accountId.value && !accounts.value.some(a => a.id === accountId.value)) accountId.value = 0; await loadEmails(); void loadStats() } catch (err) { error.value = errorMessage(err) } }
+async function accountsChanged(removedId?: number) {
+ if (removedId !== undefined) {
+  accounts.value = accounts.value.filter(a => a.id !== removedId)
+  if (accountId.value === removedId) accountId.value = 0
+  resetPage()
+ }
+ try {
+  await loadAccounts()
+  if (accountId.value && !accounts.value.some(a => a.id === accountId.value)) {
+   accountId.value = 0
+   resetPage()
+  }
+  if (selected.value && !accounts.value.some(a => a.id === selected.value?.account_id)) selected.value = null
+  previousCursors.value = []; pageCursor.value = ''
+  await loadEmails()
+  void loadStats()
+ } catch (err) { error.value = errorMessage(err) }
+}
 async function syncAccount(account: Account) {
  if (account.status === 'paused' || isAccountSyncing(account.id)) return
  syncingAccountIds.value = [...syncingAccountIds.value, account.id]
@@ -239,6 +266,7 @@ async function sync() {
  syncing.value = true; error.value = ''; notice.value = ''
  try {
   // Match the server's three-account sync limiter while keeping individual UI spinners accurate.
+  let failed = 0
   let alreadySyncing = false
   let totalSynced = 0
   let cursorIndex = 0
@@ -254,6 +282,8 @@ async function sync() {
      const result = await request<{ synced?: number; status?: 'syncing' }>(`/api/accounts/${account.id}/sync`, { method: 'POST' })
      alreadySyncing ||= result.status === 'syncing'
      totalSynced += result.synced ?? 0
+    } catch {
+     failed++
     } finally {
      syncingAccountIds.value = syncingAccountIds.value.filter(id => id !== account.id)
     }
@@ -263,7 +293,9 @@ async function sync() {
   await loadAccounts()
   if (totalSynced > 0) await loadEmails()
   void loadStats()
-  notice.value = t(alreadySyncing ? '部分邮箱正在后台同步' : '同步完成')
+  notice.value = failed
+   ? t('{failed} 个邮箱同步失败，共 {total} 个邮箱，新增 {count} 封邮件').replace('{failed}', String(failed)).replace('{total}', String(targets.length)).replace('{count}', String(totalSynced))
+   : t(alreadySyncing ? '部分邮箱正在后台同步' : '同步完成')
  } catch (err) { notice.value = ''; error.value = errorMessage(err) } finally { syncing.value = false }
 }
 function matches(email: Email): boolean {

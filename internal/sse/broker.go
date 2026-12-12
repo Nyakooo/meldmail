@@ -6,6 +6,8 @@ import (
 	"sync"
 )
 
+const MaxEventBytes = 256 * 1024
+
 type Event struct {
 	ID   uint64
 	Type string
@@ -45,7 +47,7 @@ func (b *Broker) Publish(kind string, data interface{}) error {
 	if err != nil {
 		return fmt.Errorf("sse encode: %w", err)
 	}
-	if len(encoded) > 256*1024 {
+	if len(encoded) > MaxEventBytes {
 		return fmt.Errorf("sse: event exceeds 256KiB")
 	}
 	b.mu.Lock()

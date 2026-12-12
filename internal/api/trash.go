@@ -29,7 +29,14 @@ func (s *Server) purgeEmailsBatch(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid email IDs", http.StatusBadRequest)
 		return
 	}
-	writeTrashPurgeResult(w, s.mail.PurgeEmails(r.Context(), body.IDs))
+	result, err := s.mail.PurgeEmails(r.Context(), body.IDs)
+	if len(result.Removed) > 0 && (err != nil || result.Skipped > 0) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusMultiStatus)
+		writeJSON(w, result)
+		return
+	}
+	writeTrashPurgeResult(w, err)
 }
 
 func purgeTrash(w http.ResponseWriter, r *http.Request, purge func(context.Context, int64) error) {

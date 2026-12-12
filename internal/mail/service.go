@@ -325,7 +325,7 @@ func (s *Service) Sync(ctx context.Context, id int64) (count int, result error) 
 		return s.Events.Publish("new_email", struct {
 			storage.Email
 			FromSync bool `json:"from_sync"`
-		}{Email: e, FromSync: true})
+		}{Email: listEventEmail(e), FromSync: true})
 	})
 	if err != nil {
 		return synced, err
@@ -410,4 +410,12 @@ func diagnose(err error) string {
 	default:
 		return "协议握手失败，请检查服务商设置"
 	}
+}
+
+// List notifications do not need potentially large recipient and threading headers.
+// The full metadata remains available through the mail API.
+func listEventEmail(e storage.Email) storage.Email {
+	e.ToAddrs, e.CCAddrs = "[]", "[]"
+	e.MessageID, e.InReplyTo = "", ""
+	return e
 }

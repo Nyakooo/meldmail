@@ -3,8 +3,10 @@ package imapclient
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/emersion/go-imap/v2"
 	upstream "github.com/emersion/go-imap/v2/imapclient"
 	"github.com/nyakooo/meldmail/internal/storage"
 	"io"
@@ -63,7 +65,12 @@ func TestSyncProviderIgnoresPartialLength(t *testing.T) {
 					return
 				}
 				for i, body := range []string{strings.Repeat("a", 8192), "next"} {
-					if _, err = fmt.Fprintf(serverConn, "* %d FETCH (UID %d BODYSTRUCTURE (\"TEXT\" \"PLAIN\" (\"CHARSET\" \"UTF-8\") NIL NIL \"7BIT\" %d 1 NIL NIL NIL NIL) BODY[TEXT]<0> {%d}\r\n%s)\r\n", i+1, i+1, len(body), len(body), body); err != nil {
+					subject, sender := "ok", "sender"
+					if i == 0 {
+						subject = strings.Repeat("信", 3000)
+						sender = strings.Repeat("x", 2049)
+					}
+					if _, err = fmt.Fprintf(serverConn, "* %d FETCH (UID %d ENVELOPE (NIL \"%s\" ((\"%s\" NIL \"%s\" \"example.com\")) NIL NIL NIL NIL NIL NIL NIL) BODYSTRUCTURE (\"TEXT\" \"PLAIN\" (\"CHARSET\" \"UTF-8\") NIL NIL \"7BIT\" %d 1 NIL NIL NIL NIL) BODY[TEXT]<0> {%d}\r\n%s)\r\n", i+1, i+1, subject, sender, sender, len(body), len(body), body); err != nil {
 						break
 					}
 				}
@@ -107,14 +114,44 @@ func TestSyncProviderIgnoresPartialLength(t *testing.T) {
 	snippets := map[uint32]string{}
 	for _, email := range page.Emails {
 		snippets[email.UID] = email.Snippet
+		if email.UID == 1 && (email.Subject != strings.Repeat("信", 8192/3) || len(email.FromName) != 2048 || email.FromAddr != "") {
+			t.Fatal("oversized display metadata not safely bounded or invalid reply address retained")
+		}
+		if email.UID == 2 && (email.Subject != "ok" || email.FromAddr != "sender@example.com") {
+			t.Fatal("following message changed")
+		}
 	}
 	if snippets[1] != strings.Repeat("a", 500) || snippets[2] != "next" {
 		t.Fatal("snippet limit or next response decoding failed")
+	}
+	if count, err := client.Sync(ctx, store, account, nil); err != nil || count != 0 {
+		t.Fatalf("second sync after oversized metadata: count=%d err=%v", count, err)
 	}
 	if err := client.Close(); err != nil {
 		t.Fatal(err)
 	}
 	if err := <-serverDone; err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestBoundedAddressList(t *testing.T) {
+	address := imap.Address{Mailbox: strings.Repeat("&", 50), Host: "example.com"}
+	entries := make([]imap.Address, 500)
+	for i := range entries {
+		entries[i] = address
+	}
+	raw, err := addresses(entries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	if len(raw) > 65536 || json.Unmarshal([]byte(raw), &got) != nil || len(got) == 0 {
+		t.Fatal("expected nonempty bounded JSON list")
+	}
+	for _, item := range got {
+		if item != address.Addr() {
+			t.Fatal("partial address")
+		}
 	}
 }

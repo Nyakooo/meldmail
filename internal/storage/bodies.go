@@ -94,15 +94,25 @@ func (s *Store) BodyPrefetchCandidates(ctx context.Context) ([]int64, error) {
 	return ids, nil
 }
 
-// BodyPrefetchTargets returns uncached active non-trash emails ordered by
-// unread inbox priority, proxy latency risk, and recency within the cache cap.
-func (s *Store) BodyPrefetchTargets(ctx context.Context) (targets []BodyPrefetchCandidate, resultErr error) {
+// BodyPrefetchCapacity reserves room for one maximum-size response because
+// the decoded body and attachment metadata sizes are unknown until fetch.
+func (s *Store) BodyPrefetchCapacity(ctx context.Context) (available, unreadOnly bool, err error) {
 	var cachedEntries int
 	var cachedBytes int64
 	if err := s.DB.QueryRowContext(ctx, "SELECT COUNT(*), COALESCE(SUM(size_bytes), 0) FROM email_bodies").Scan(&cachedEntries, &cachedBytes); err != nil {
-		return nil, fmt.Errorf("storage read body cache usage: %w", err)
+		return false, false, fmt.Errorf("storage read body cache usage: %w", err)
 	}
-	unreadOnly := cachedEntries >= BodyCacheEntries || cachedBytes >= BodyCacheBytes*9/10
+	available = cachedEntries < BodyCacheEntries && BodyCacheBytes-cachedBytes >= MaxCachedBodyBytes+MaxCachedAttachmentMetadataBytes
+	return available, cachedBytes >= BodyCacheBytes*9/10, nil
+}
+
+// BodyPrefetchTargets returns uncached active non-trash emails ordered by
+// unread inbox priority, proxy latency risk, and recency within the cache cap.
+func (s *Store) BodyPrefetchTargets(ctx context.Context) (targets []BodyPrefetchCandidate, resultErr error) {
+	available, unreadOnly, err := s.BodyPrefetchCapacity(ctx)
+	if err != nil || !available {
+		return nil, err
+	}
 	filter := ""
 	if unreadOnly {
 		filter = " AND recent.role='inbox' AND recent.is_read=0"

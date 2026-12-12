@@ -15,6 +15,7 @@ import (
 	"net/textproto"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/emersion/go-imap/v2"
 	upstream "github.com/emersion/go-imap/v2/imapclient"
@@ -106,12 +107,15 @@ func metadata(message *upstream.FetchMessageData) (storage.Email, error) {
 				continue
 			}
 			env := v.Envelope
-			e.Subject = env.Subject
+			e.Subject = displayText(env.Subject, storage.MaxSubjectBytes)
 			e.MessageID = env.MessageID
 			e.InReplyTo = strings.Join(env.InReplyTo, " ")
 			if len(env.From) > 0 {
-				e.FromName = env.From[0].Name
-				e.FromAddr = env.From[0].Addr()
+				e.FromName = displayText(env.From[0].Name, storage.MaxFromNameBytes)
+				// Never turn a truncated sender into a different reply destination.
+				if addr := env.From[0].Addr(); len(addr) <= storage.MaxFromAddrBytes {
+					e.FromAddr = addr
+				}
 			}
 			to, err := addresses(env.To)
 			if err != nil {
@@ -152,19 +156,41 @@ func metadata(message *upstream.FetchMessageData) (storage.Email, error) {
 	e.Snippet = snippet(raw.Bytes(), structure)
 	return e, nil
 }
-func addresses(values []imap.Address) (string, error) {
-	addrs := make([]string, 0, len(values))
-	for _, a := range values {
-		if a.Addr() != "" {
-			addrs = append(addrs, a.Addr())
-		}
+
+func displayText(value string, limit int) string {
+	if len(value) <= limit {
+		return value
 	}
-	data, err := json.Marshal(addrs)
-	if err != nil {
-		return "", fmt.Errorf("imap addresses: %w", err)
+	for limit > 0 && !utf8.RuneStart(value[limit]) {
+		limit--
 	}
-	return string(data), nil
+	return value[:limit]
 }
+
+func addresses(values []imap.Address) (string, error) {
+	var out strings.Builder
+	out.WriteByte('[')
+	separator := ""
+	for _, a := range values {
+		addr := a.Addr()
+		if addr == "" || len(addr) > storage.MaxAddressListBytes-len(`[""]`) {
+			continue
+		}
+		encoded, err := json.Marshal(addr)
+		if err != nil {
+			return "", fmt.Errorf("imap addresses: %w", err)
+		}
+		if out.Len()+len(separator)+len(encoded)+1 > storage.MaxAddressListBytes {
+			break
+		}
+		out.WriteString(separator)
+		out.Write(encoded)
+		separator = ","
+	}
+	out.WriteByte(']')
+	return out.String(), nil
+}
+
 func snippet(data []byte, structure imap.BodyStructure) string {
 	if structure == nil {
 		return ""

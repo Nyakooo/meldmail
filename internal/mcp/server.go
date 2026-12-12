@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/nyakooo/meldmail/internal/mail"
+	"github.com/nyakooo/meldmail/internal/mail/imapclient"
 	"github.com/nyakooo/meldmail/internal/storage"
 )
 
@@ -295,6 +296,8 @@ func validID(raw json.RawMessage) bool {
 }
 func safeError(err error) string {
 	switch {
+	case errors.Is(err, imapclient.ErrBodyTooLarge):
+		return "Message body exceeds 5 MiB"
 	case errors.Is(err, ErrInvalid), errors.Is(err, mail.ErrInvalidMessage), errors.Is(err, storage.ErrInvalidQuery):
 		return "Invalid tool arguments"
 	case errors.Is(err, ErrCapacity):

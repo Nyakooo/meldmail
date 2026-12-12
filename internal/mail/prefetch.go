@@ -286,6 +286,20 @@ func (s *Service) prefetchBatchItem(ctx, batchCtx context.Context, client *imapc
 	if account.Status != "active" || folder.Role == "trash" {
 		return true, true
 	}
+	// Earlier items in this batch may have consumed the remaining capacity.
+	available, unreadOnly, err := s.Store.BodyPrefetchCapacity(batchCtx)
+	if err != nil {
+		if batchCtx.Err() == nil {
+			slog.Default().LogAttrs(ctx, slog.LevelWarn, "mail prefetch capacity check failed", logging.Failure(err)...)
+		}
+		return false, false
+	}
+	if !available {
+		return false, false
+	}
+	if unreadOnly && (folder.Role != "inbox" || e.IsRead) {
+		return true, true
+	}
 	source, err := bodySource(e, account, folder)
 	if err != nil {
 		recordCooldown(emailCooldown, id, prefetchSkipCooldown)

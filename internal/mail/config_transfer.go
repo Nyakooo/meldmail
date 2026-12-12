@@ -6,7 +6,6 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"strings"
 	"unicode/utf8"
@@ -20,7 +19,12 @@ import (
 const configIterations = 600000
 const maxConfigBytes = 512 * 1024
 
-var ErrInvalidConfig = errors.New("配置密码不正确或文件已损坏")
+// ConfigInputError contains only fixed validation messages safe to show to users.
+type ConfigInputError string
+
+func (e ConfigInputError) Error() string { return string(e) }
+
+const ErrInvalidConfig = ConfigInputError("配置密码不正确或文件已损坏")
 
 // The portable envelope contains no plaintext account or credential fields.
 type ConfigBundle struct {
@@ -56,6 +60,9 @@ func configCipher(password string, salt []byte) (*secret.Cipher, error) {
 	return secret.New(key)
 }
 func (s *Service) configSlot(ctx context.Context) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	select {
 	case s.configWork <- struct{}{}:
 		return func() { <-s.configWork }, nil
@@ -70,14 +77,14 @@ func (s *Service) ExportConfig(ctx context.Context, password string) (ConfigBund
 	}
 	defer release()
 	if !validConfigPassword(password) {
-		return ConfigBundle{}, errors.New("配置密码至少 12 个字符，最多 512 字节")
+		return ConfigBundle{}, ConfigInputError("配置密码至少 12 个字符，最多 512 字节")
 	}
 	accounts, err := s.Store.Accounts(ctx)
 	if err != nil {
 		return ConfigBundle{}, err
 	}
 	if len(accounts) == 0 || len(accounts) > 100 {
-		return ConfigBundle{}, errors.New("可导出 1 至 100 个邮箱配置")
+		return ConfigBundle{}, ConfigInputError("可导出 1 至 100 个邮箱配置")
 	}
 	payload := configPayload{Accounts: make([]configAccount, 0, len(accounts))}
 	for _, account := range accounts {
@@ -114,7 +121,7 @@ func (s *Service) ExportConfig(ctx context.Context, password string) (ConfigBund
 	}
 	defer clear(plain)
 	if len(plain) > maxConfigBytes {
-		return ConfigBundle{}, errors.New("配置文件超过大小限制")
+		return ConfigBundle{}, ConfigInputError("配置文件超过大小限制")
 	}
 	salt := make([]byte, 16)
 	if _, err := rand.Read(salt); err != nil {
@@ -147,6 +154,9 @@ func (s *Service) ImportConfig(ctx context.Context, password string, bundle Conf
 	if err != nil {
 		return result, ErrInvalidConfig
 	}
+	if err := ctx.Err(); err != nil {
+		return result, err
+	}
 	plain, err := cipher.Decrypt(bundle.Data)
 	if err != nil {
 		return result, ErrInvalidConfig
@@ -157,7 +167,7 @@ func (s *Service) ImportConfig(ctx context.Context, password string, bundle Conf
 		return result, ErrInvalidConfig
 	}
 	if _, err := proxy.New("global", "", payload.GlobalProxy); err != nil {
-		return result, errors.New("导入的默认代理配置无效")
+		return result, ConfigInputError("导入的默认代理配置无效")
 	}
 	// Last complete connection wins; an omitted credential never erases an earlier one.
 	unique := make([]configAccount, 0, len(payload.Accounts))
@@ -197,7 +207,7 @@ func (s *Service) ImportConfig(ctx context.Context, password string, bundle Conf
 		}
 		account, err := s.Prepare(ctx, input.AccountInput, nil)
 		if err != nil {
-			return result, errors.New("邮箱配置不完整或无效，未写入任何配置")
+			return result, ConfigInputError("邮箱配置不完整或无效，未写入任何配置")
 		}
 		if input.RefreshToken != "" {
 			credentials, err := s.Credentials(account)

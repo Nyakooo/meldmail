@@ -11,6 +11,21 @@ import (
 	"github.com/nyakooo/meldmail/internal/mail"
 )
 
+// A transfer performs 600,000 PBKDF2 rounds under the container CPU quota.
+const configTransferTimeout = 45 * time.Second
+
+func configTransferError(w http.ResponseWriter, err error) {
+	var input mail.ConfigInputError
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		http.Error(w, "配置操作超时，请稍后重试", http.StatusServiceUnavailable)
+	case errors.As(err, &input):
+		http.Error(w, input.Error(), http.StatusBadRequest)
+	default:
+		http.Error(w, "配置操作失败，请稍后重试", http.StatusInternalServerError)
+	}
+}
+
 func (s *Server) configTransferSlot(w http.ResponseWriter) bool {
 	select {
 	case s.configRequests <- struct{}{}:
@@ -44,11 +59,11 @@ func (s *Server) exportConfig(w http.ResponseWriter, r *http.Request) {
 	if !configRequest(w, r, &input) {
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), configTransferTimeout)
 	defer cancel()
 	bundle, err := s.mail.ExportConfig(ctx, input.Password)
 	if err != nil {
-		http.Error(w, "配置导出失败，请确认密码至少 12 个字符且已有邮箱配置", 400)
+		configTransferError(w, err)
 		return
 	}
 	w.Header().Set("Content-Disposition", `attachment; filename="meldmail-config.json"`)
@@ -66,15 +81,11 @@ func (s *Server) importConfig(w http.ResponseWriter, r *http.Request) {
 	if !configRequest(w, r, &input) {
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), configTransferTimeout)
 	defer cancel()
 	result, err := s.mail.ImportConfig(ctx, input.Password, input.Bundle)
 	if err != nil {
-		if errors.Is(err, mail.ErrInvalidConfig) {
-			http.Error(w, mail.ErrInvalidConfig.Error(), 400)
-		} else {
-			http.Error(w, "配置导入失败，未写入任何配置；请检查文件与邮箱字段", 400)
-		}
+		configTransferError(w, err)
 		return
 	}
 	writeJSON(w, result)

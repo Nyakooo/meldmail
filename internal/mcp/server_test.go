@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"mime"
 	"net/http"
 	"net/http/httptest"
 	netmail "net/mail"
@@ -261,6 +262,9 @@ eventLoop:
 	if _, err := store.DB.ExecContext(ctx, "DROP TRIGGER fail_success_audit"); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := store.DB.ExecContext(ctx, "UPDATE emails SET subject=? WHERE id=?", strings.Repeat("信", 2730), emailID); err != nil {
+		t.Fatal(err)
+	}
 	for _, name := range []string{"reply_email", "forward_email"} {
 		args := map[string]interface{}{"account_id": account.ID, "email_id": emailID, "text": "A note"}
 		if name == "forward_email" {
@@ -276,6 +280,14 @@ eventLoop:
 		message, err := netmail.ReadMessage(bytes.NewReader(<-deliveries))
 		if err != nil {
 			t.Fatal(err)
+		}
+		prefix := "Re: "
+		if name == "forward_email" {
+			prefix = "Fwd: "
+		}
+		subject, err := new(mime.WordDecoder).DecodeHeader(message.Header.Get("Subject"))
+		if err != nil || subject != prefix+strings.Repeat("信", (8192-len(prefix))/3) {
+			t.Fatalf("%s generated invalid subject (%d bytes): %v", name, len(subject), err)
 		}
 		if name == "reply_email" && message.Header.Get("In-Reply-To") != "<mcp-original@example.com>" {
 			t.Fatal("MCP reply threading missing")
@@ -383,11 +395,11 @@ func TestBatchMarkArchiveAndRejectBatch(t *testing.T) {
 	if err != nil || len(listed.Tools) != 9 {
 		t.Fatalf("expected 9 tools, got %d err=%v", len(listed.Tools), err)
 	}
-	marked, err := session.CallTool(ctx, &sdk.CallToolParams{Name: "mark_email_read", Arguments: map[string]interface{}{"email_ids": ids, "is_read": true}})
+	marked, err := session.CallTool(ctx, &sdk.CallToolParams{Name: "mark_email_read", Arguments: map[string]interface{}{"email_ids": append(ids, ids[0], int64(999999)), "is_read": true}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if out := toolOutput(t, marked); out["status"] != "queued" || out["count"] != float64(2) {
+	if out := toolOutput(t, marked); out["status"] != "queued" || out["count"] != float64(2) || out["skipped"] != float64(1) {
 		t.Fatalf("unexpected mark_email_read batch output: %+v", out)
 	}
 	archived, err := session.CallTool(ctx, &sdk.CallToolParams{Name: "archive_email", Arguments: map[string]interface{}{"email_ids": ids}})
