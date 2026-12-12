@@ -15,10 +15,12 @@ args=sys.argv[1:]
 with open(os.environ['DOCKER_TRACE'],'a') as log: log.write(json.dumps(args)+'\n')
 if args[:1]==['compose'] and '--environment' in args:
  print('MELDMAIL_HOST_PROXY_PORT='+os.environ.get('TEST_PROXY_PORT',''))
+if args[:2]==['image','inspect'] and args[2]=='sha256:project' and os.environ.get('FAIL_STAGE')=='inspect':
+ sys.exit(1)
 if args[:2]==['image','ls']:
  print('sha256:project\nsha256:legacy\nsha256:other\nsha256:used')
 elif args[:2]==['image','inspect']:
- print({'sha256:project':'meldmail|["/app/meldmail"]|/app','sha256:legacy':'<no value>|["/app/meldmail"]|/app','sha256:other':'other|["/app/other"]|/app','sha256:used':'meldmail|["/app/meldmail"]|/app'}[args[2]])
+ print({'sha256:project':'meldmail|["/app/meldmail"]|/app','sha256:legacy':'<no value>|["/app/meldmail"]|/app','sha256:other':'other|["/app/meldmail"]|/app','sha256:used':'meldmail|["/app/meldmail"]|/app'}[args[2]])
 elif args[:1]==['ps'] and 'ancestor=sha256:used' in args:
  print('existing-container')
 if args[:1]==['compose'] and os.environ.get('FAIL_STAGE') in ('pull','up') and os.environ['FAIL_STAGE'] in args:
@@ -64,6 +66,17 @@ class DeployTests(unittest.TestCase):
         self.assertEqual([call[2] for call in calls if call[:2] == ['image', 'rm']],
                          ['sha256:project', 'sha256:legacy'])
         self.assertEqual((self.directory / '.env').read_text(), 'MELDMAIL_MASTER_KEY=fixture\n')
+
+    def test_cleanup_error_does_not_fail_healthy_deployment(self):
+        result, calls = self.run_script(fail='inspect')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('sha256:project', result.stderr)
+        self.assertEqual([call[2] for call in calls if call[:2] == ['image', 'rm']], ['sha256:legacy'])
+        self.assertIn('部署完成', result.stdout)
+
+    def test_cleanup_only_reports_partial_failure(self):
+        result, _ = self.run_script('--cleanup-only', fail='inspect')
+        self.assertNotEqual(result.returncode, 0)
 
     def test_pull_failure_does_not_replace_container_or_clean(self):
         result, calls = self.run_script(fail='pull')

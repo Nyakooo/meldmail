@@ -11,6 +11,9 @@ def docker(*args: str) -> str:
     return subprocess.check_output(['docker', *args], text=True).strip()
 
 
+if not __debug__:
+    raise SystemExit('Checks require assertions. Remove -O/-OO and unset PYTHONOPTIMIZE.')
+
 container = json.loads(docker('inspect', 'meldmail'))[0]
 limits = container['HostConfig']
 assert limits['Memory'] == 256 * 1024 * 1024, 'expected 256MiB container limit'

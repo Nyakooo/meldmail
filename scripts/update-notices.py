@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[1]
 def main():
     packages = subprocess.check_output(
         ['go', 'list', '-deps', '-test', '-f',
-         '{{if .Module}}{{.Module.Path}}|{{.Module.Version}}|{{.Module.Dir}}{{end}}', './...'],
+         '{{if .Module}}{{.Module.Path}}|{{.Module.Version}}|{{.Module.Dir}}{{end}}', './cmd/...', './internal/...', './migrations/...'],
         cwd=ROOT, text=True)
     dependencies = {}
     for line in packages.splitlines():
@@ -19,7 +19,12 @@ def main():
         name, version, directory = line.split('|')
         if version:
             dependencies[(name, version)] = Path(directory)
-    for name in ('vue', '@vue/shared', '@vue/reactivity', '@vue/runtime-core', '@vue/runtime-dom'):
+    manifest = json.loads((ROOT / 'web' / 'package.json').read_text())
+    runtime = {'vue', '@vue/shared', '@vue/reactivity', '@vue/runtime-core', '@vue/runtime-dom'}
+    unreviewed = set(manifest.get('dependencies', {})) - runtime
+    if unreviewed:
+        raise RuntimeError(f"Review runtime licenses and transitive dependencies for: {', '.join(sorted(unreviewed))}")
+    for name in sorted(runtime):
         directory = ROOT / 'web' / 'node_modules' / name
         package = json.loads((directory / 'package.json').read_text())
         dependencies[(name, package['version'])] = directory

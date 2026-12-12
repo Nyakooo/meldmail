@@ -7,25 +7,36 @@ cd "$script_dir"
 
 cleanup_images() {
     removed=0
-    candidates=$(docker image ls --filter dangling=true --quiet --no-trunc)
+    failed=0
+    candidates=$(docker image ls --filter dangling=true --quiet --no-trunc) || return 1
     for image_id in $candidates; do
         # Support both labelled releases and older MeldMail images.
-        identity=$(docker image inspect "$image_id" --format '{{index .Config.Labels "io.meldmail.project"}}|{{json .Config.Entrypoint}}|{{.Config.WorkingDir}}')
+        if ! identity=$(docker image inspect "$image_id" --format '{{index .Config.Labels "io.meldmail.project"}}|{{json .Config.Entrypoint}}|{{.Config.WorkingDir}}'); then
+            printf '无法检查镜像 %s，已跳过。\n' "$image_id" >&2
+            failed=1
+            continue
+        fi
         case "$identity" in
-            'meldmail|'*|*'|["/app/meldmail"]|/app') ;;
+            'meldmail|'*|'|["/app/meldmail"]|/app'|'<no value>|["/app/meldmail"]|/app') ;;
             *) continue ;;
         esac
-        referenced=$(docker ps --all --quiet --filter "ancestor=$image_id")
+        if ! referenced=$(docker ps --all --quiet --filter "ancestor=$image_id"); then
+            printf '无法确认镜像 %s 的引用，已跳过。\n' "$image_id" >&2
+            failed=1
+            continue
+        fi
         if [ -n "$referenced" ]; then
             continue
         fi
         if docker image rm "$image_id"; then
             removed=$((removed + 1))
         else
+            failed=1
             printf '未删除镜像 %s（可能刚被其他容器引用）。\n' "$image_id" >&2
         fi
     done
     printf '已清理 %s 个 MeldMail 悬空镜像。\n' "$removed"
+    return "$failed"
 }
 
 case "${1:-}" in
@@ -80,9 +91,9 @@ printf '拉取 MeldMail 镜像…\n'
 compose pull meldmail
 printf '启动并检查 MeldMail…\n'
 if ! compose up --detach --no-build --pull never --wait --wait-timeout 90 meldmail; then
-    printf '部署未通过健康检查，未清理镜像。请运行 docker compose logs --tail=50 meldmail 排查。\n' >&2
+    printf '部署未通过健康检查，未清理镜像。请运行 docker compose logs --tail=50 meldmail 排查。回滚前请确认数据库兼容性，步骤见 docs/OPERATIONS.md。\n' >&2
     exit 1
 fi
-cleanup_images
+cleanup_images || printf '服务已通过健康检查，镜像清理未全部完成，可用 --cleanup-only 重试。\n' >&2
 compose ps meldmail
 printf '部署完成：默认访问 http://127.0.0.1:18085；自定义端口请查看上方映射（MELDMAIL_HTTP_PORT）\n'

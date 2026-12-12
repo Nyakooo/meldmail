@@ -149,6 +149,9 @@ def docker(*args, **kwargs):
 
 
 def main():
+    if not __debug__:
+        raise SystemExit('Checks require assertions. Remove -O/-OO and unset PYTHONOPTIMIZE.')
+
     image = os.getenv('MELDMAIL_TEST_IMAGE', 'ghcr.io/nyakooo/meldmail:latest')
     with tempfile.TemporaryDirectory(prefix='meldmail-m6-') as directory:
         tmp = Path(directory)
@@ -367,8 +370,8 @@ def run_container(tmp, fixture, image):
         # A single persistent SSE connection must not prevent graceful exit.
         stream = client.open(base + '/api/events', timeout=10)
         try:
-            started = time.monotonic()
             docker('exec', name, 'chown', '-R', f'{os.getuid()}:{os.getgid()}', '/data')
+            started = time.monotonic()
             docker('stop', '--time', '20', name)
             shutdown = time.monotonic() - started
         finally:

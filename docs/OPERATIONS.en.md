@@ -200,6 +200,8 @@ To clean only this project's dangling images:
 ./deploy.sh --cleanup-only
 ```
 
+After a healthy deployment, cleanup failures produce a warning. Standalone `--cleanup-only` returns a nonzero exit code on cleanup failure.
+
 Other projects' images, images referenced by containers and build caches are retained. The script does not run global `docker system prune`. Documentation and host port mapping changes do not themselves require a new application image; the current workflow still builds on pushes to `master`.
 
 ## Data and backups
